@@ -166,7 +166,7 @@ Track details have a persistent date/sport/distance/duration header and four tab
 
 Open a recorded track and use the **Edit activity** shortcut in the details header, or expand **Overview → Activity type**. Choose its **Activity type** (for example, change cycling to running) and select **Save activity**. The activity list, summary, and sport filters refresh with the corrected classification. **Reset to file type** restores the activity type from its imported source.
 
-Ski touring (`ski_touring`) is available in the activity-type editor. After assigning it to a track, it appears in the Summary, Heatmap, Segments, and Destinations sport selectors, alongside other recorded sports.
+Ski touring (`ski_touring`) and Cross-country skating (`cross_country_skating`) are available in the activity-type editor. After assigning either to a track, it appears in the Summary, Heatmap, Segments, and Destinations sport selectors, alongside other recorded sports.
 
 Corrections are local to this library: the original FIT/GPX and the Garmin Connect activity remain unchanged. The SQLite database stores the correction separately, preserving it through FIT/GPX reimports and tracking the latest type read from the source file. Back up SQLite to preserve corrections. Concurrent or stale edits return a conflict instead of overwriting a newer correction.
 

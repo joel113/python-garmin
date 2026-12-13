@@ -4,7 +4,7 @@ from contextlib import closing
 from garmin_library.errors import AppError
 from garmin_library.transactions import write_transaction
 
-COMMON_SPORTS={'cycling','running','walking','hiking','swimming','ski_touring','training','other'}
+COMMON_SPORTS={'cycling','running','walking','hiking','swimming','ski_touring','cross_country_skating','training','other'}
 
 
 def _row(db,aid):

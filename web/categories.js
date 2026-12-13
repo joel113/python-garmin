@@ -261,7 +261,7 @@ window.categoryUI=(()=>{
   async function refreshDefinitions(){
     defs=await request("/api/categories");renderLabels();populateFilters();
     by("category-bulk-label").replaceChildren();for(const d of defs.filter(d=>!d.archived))by("category-bulk-label").add(new Option(d.name+(d.sport?" · "+sportName(d.sport):""),d.id));
-    by("category-sports").replaceChildren(...[...new Set(["running","cycling","walking","swimming","ski_touring",...activities.map(a=>a.sport).filter(Boolean)])].map(value=>new Option(value,value)));
+    by("category-sports").replaceChildren(...[...new Set(["running","cycling","walking","swimming","ski_touring","cross_country_skating",...activities.map(a=>a.sport).filter(Boolean)])].map(value=>new Option(value,value)));
   }
   function zoneRow(profile={sport:"running",effective_date:"2000-01-01",preferred_source:"heart_rate"}){
     const row=document.createElement("div");row.className="category-zone";
