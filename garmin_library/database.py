@@ -242,6 +242,8 @@ def _setup_schema(db):
     setup_network_schema(db)
     from garmin_library.category_schema import setup_category_schema
     setup_category_schema(db)
+    from garmin_library.training_schema import setup_training_schema
+    setup_training_schema(db)
 
 def setup_route_matching_queue(db):
     """Install durable per-route jobs once, preserving completed legacy caches."""

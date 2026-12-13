@@ -7,7 +7,7 @@ import json
 
 from garmin_library.errors import AppError
 from garmin_library.transactions import operation
-from garmin_library.http import categories, activities, destinations, garmin, network_coverage, route_matching, routes, segments
+from garmin_library.http import training, categories, activities, destinations, garmin, network_coverage, route_matching, routes, segments
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -23,6 +23,8 @@ class Handler(SimpleHTTPRequestHandler):
     @operation('http.get')
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path.startswith('/api/training') or (path.startswith('/api/track/') and path.endswith('/training')):
+            return training.handle(self,'GET')
         if path.startswith(('/api/categories', '/api/category-settings', '/api/category-analysis')) or (path.startswith('/api/track/') and path.endswith('/categories')):
             return categories.handle(self,'GET')
         if path=='/api/garmin/fetch':
@@ -55,6 +57,8 @@ class Handler(SimpleHTTPRequestHandler):
     @operation('http.mutation')
     def mutation_request(self, method):
         path = urlsplit(self.path).path
+        if path.startswith('/api/training'):
+            return training.handle(self,method)
         if path.startswith(('/api/categories', '/api/category-settings', '/api/category-analysis')) or (path.startswith('/api/track/') and path.endswith('/categories')):
             return categories.handle(self,method)
         if path.startswith('/api/track/'):

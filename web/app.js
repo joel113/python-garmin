@@ -209,6 +209,7 @@ async function showTrack(id) {
   $("#track-details").hidden=false;
   window.activityEditUI?.show(id);
   window.categoryUI?.showTrack(id);
+  window.trainingUI?.showTrackLink(id);
   const activity=activities.find(a=>a.id===id);
   renderTrackOverview(activity,id);
   loadTrackEquipment(id,version);
@@ -551,11 +552,13 @@ async function showHeat() {
   } catch(error) { $("#heat-status").textContent="Could not load routes."; report(error); }
 }
 function switchView(view) {
+  if(window.trainingUI && !window.trainingUI.allowNavigate(view))return false;
   if(window.categoryUI && !window.categoryUI.allowNavigate(view))return false;
   if(window.routesUI && !window.routesUI.allowNavigate(view)) return false;
   if (window.segmentUI && !window.segmentUI.allowNavigate(view)) return false;
   const viewRequest=++viewVersion;
   window.navigationUI?.viewChanged(view,selected);
+  if(window.trainingUI && view!=="training")window.trainingUI.hide();
   if(window.categoryUI && view!=="categories") window.categoryUI.hide();
   if(window.routesUI && view!=="routes") window.routesUI.hide();
   if(window.destinationUI && view!=="destinations") window.destinationUI.hide();
@@ -572,11 +575,13 @@ function switchView(view) {
       if (view==="destinations") window.destinationUI.show();
       if (view==="routes") window.routesUI.show();
       if (view==="categories") window.categoryUI?.show();
+      if (view==="training") window.trainingUI?.show();
       if (view==="tracks") {
         getMap("map");
         if (!selected) { const first=activities.find(a=>a.has_track); if (first) showTrack(first.id); }
         else {
           window.categoryUI?.refreshTrack(selected);
+          window.trainingUI?.showTrackLink(selected);
           loadTrackSegments(selected,trackVersion);
           if(window.routeMatchUI) window.routeMatchUI.show("track",selected,getMap("map"));
         }

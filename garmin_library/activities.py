@@ -215,6 +215,8 @@ def import_file(db: sqlite3.Connection, path: Path) -> bool:
         available=any(point[6] is not None for point in points)
         bounds=(min(p[2] for p in points),max(p[2] for p in points),min(p[3] for p in points),max(p[3] for p in points)) if points else None
         def persist(connection):
+            training_links=connection.execute('SELECT item_id,activity_id,created_at FROM training_activity_links WHERE activity_id=?',(aid,)).fetchall()
+            training_rejections=connection.execute('SELECT item_id,activity_id,signature FROM training_candidate_rejections WHERE activity_id=?',(aid,)).fetchall()
             category_job=connection.execute('SELECT revision FROM category_jobs WHERE activity_id=?',(aid,)).fetchone()
             categories=connection.execute('SELECT activity_id,revision,labels_json,reviewed_json,rejections_json,updated_at FROM activity_categories WHERE activity_id=?',(aid,)).fetchone()
             old=connection.execute('SELECT sport FROM activities WHERE id=?',(aid,)).fetchone()
@@ -224,6 +226,11 @@ def import_file(db: sqlite3.Connection, path: Path) -> bool:
             connection.execute('DELETE FROM activities WHERE id=?',(aid,))
             connection.execute('INSERT INTO activities(id,file_path,start_time,sport,duration_s,distance_m) VALUES(?,?,?,?,?,?)',
                 (aid,str(Path('storage/activities')/path.name),str(meta['start_time'] or ''),effective_sport,meta['duration_s'],meta['distance_m']))
+            if training_links:
+                connection.executemany('INSERT INTO training_activity_links VALUES(?,?,?)',[tuple(row) for row in training_links])
+                connection.executemany('UPDATE training_items SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?',[(row['item_id'],) for row in training_links])
+            if training_rejections:
+                connection.executemany('INSERT INTO training_candidate_rejections VALUES(?,?,?)',[tuple(row) for row in training_rejections])
             if category_job is not None:
                 connection.execute('UPDATE category_jobs SET revision=? WHERE activity_id=?',(category_job['revision']+1,aid))
             if categories is not None:

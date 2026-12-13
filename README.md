@@ -545,3 +545,142 @@ The local HTTP interfaces are `/api/categories` (definitions),
 where editing existing data. Workers calculate outside write transactions and publish
 only when their activity and global analysis revisions still match. Category work is
 independent of segment, route, and street/path matching.
+
+## Training planner
+
+Open **Training**, directly below Summary, to plan Monday–Sunday weeks. Navigate
+between weeks or choose any date in the desired week. Add several sessions on a
+day, or use **Flexible this week** until you decide on a date. Editing the planned
+date moves a session, including across week boundaries; the order buttons move it
+within its day or flexible area.
+
+Each session has a title, sport, optional duration (minutes), distance (kilometres),
+ascent (metres), category labels, planning notes, and an optional existing route.
+Targets remain independent of the route's geometry and notes. All supported sports,
+including Ski touring and Cross-country skating, are available. Archived or
+sport-specific categories already attached to a plan remain visible; newly assigned
+labels must be active and compatible with the sport. Choose at most one purpose
+and intensity label, plus any number of session labels.
+
+Use **Training → Import JSON** to paste sessions or upload a `.json` file. Choose
+**Insert example** for a template using the selected week. Preview the dates,
+targets, categories, and duplicate handling, then select **Import sessions**.
+The right-aligned **Download schema** link saves
+[`training-import.schema.json`](web/training-import.schema.json), a JSON Schema
+(Draft 2020-12) describing the supported version 1 input forms, fields, units,
+and mutually exclusive aliases. It is also served at `/training-import.schema.json`.
+The schema documents structural validation; the server additionally checks real
+calendar dates, Monday weeks, available sports, category compatibility, and route
+references. Imports use ordinary JSON, without JSON-LD processing.
+For example:
+
+```json
+{
+  "version": 1,
+  "week_start": "2026-12-14",
+  "sessions": [
+    {
+      "title": "Easy endurance run",
+      "sport": "running",
+      "date": "2026-12-15",
+      "duration_minutes": 45,
+      "distance_km": 8,
+      "categories": ["Training", "Endurance"],
+      "notes": "Keep the effort comfortable."
+    },
+    {
+      "title": "Flexible ski tour",
+      "sport": "ski_touring",
+      "duration_minutes": 90,
+      "ascent_m": 600
+    }
+  ]
+}
+```
+
+The UI also accepts a single session object or an array of sessions. A session
+without `date` is flexible in its `week_start`, falling back to the document's
+week or the week selected in the UI. Flexible weeks must start on Monday. Dated
+sessions belong to the week containing their date, so a batch can span weeks.
+Only `title` and `sport` are required for dated sessions; targets, notes,
+categories, and an existing `route_id` are optional.
+
+Category names must match existing active categories for that sport (case is
+ignored); imports do not create categories. Alternatively, supply `labels` as an
+array of category IDs. Native fields `scheduled_date`, `duration_s`, and
+`distance_m` are also accepted, but do not combine them with their equivalent
+`date`, `duration_minutes`, or `distance_km` fields. Targets must be JSON numbers;
+duration and distance must be positive, while ascent may be zero.
+
+Each import supports up to 100 sessions and a 1 MiB request. All rows must be
+valid before anything is inserted. Confirmation revalidates the preview and adds
+the batch atomically. Exact duplicates within the batch or already in the planner
+are skipped, including completed plans; existing sessions are never overwritten.
+Imported sessions start as planned with no linked recordings. If a request fails
+or its preview becomes stale, preview again before retrying.
+
+For local API clients, send the document object to
+`POST /api/training/import/preview`, then send the same document with the returned
+`preview_token` to `POST /api/training/import`. Both endpoints use the existing
+same-origin mutation protections. Unlike the UI, the API expects the document
+object containing `sessions`; specify `week_start` for flexible sessions.
+
+The calendar shows planned targets and totals from linked recordings. Actual
+recordings belong to their planned item's week even if performed earlier or later;
+the actual recording date is shown. Skipped plans do not contribute target totals.
+Missing measurements display **Unavailable**, not a fabricated zero. Ascent is an
+estimate derived from stored elevation pairs, excluding GPS/time discontinuities
+and implausible vertical jumps. It can cover only part of a recording; no full
+sensor backfill or original-file modification is performed.
+
+After an activity is imported, open the planned session and review **Link recorded
+activities**. Suggestions consider the same sport within three days of a planned
+date, or the flexible week plus three days on either side. The planned day/week
+comes first, then available fresh route matches, target differences, and shared
+confirmed categories. The visible candidate page also refines comparisons using
+available ascent. These are reviewable candidates, not probabilities or automatic
+links. This matching is separate from the category-learning model and does not
+alter actual category labels or review state.
+
+Use **Search all dates** to find another recording, optionally including other
+sports. Select one or several recordings; the comparison shows their combined
+metrics alongside existing links before **Link selected recordings**. A recording
+can belong to only one training item, including known duplicate Garmin imports.
+Already linked recordings identify their owner so you can unlink them there first.
+Indoor recordings without GPS can be linked normally. Mismatched sports remain
+visible with a warning and are never silently unlinked after a correction.
+
+Confirming a link marks the session completed regardless of whether all targets
+were achieved; differences remain visible. You can also complete a session manually
+without a recording. Removing the last recording returns the item to planned,
+unless it was explicitly completed manually. To skip a session, unlink recordings
+first; reopen a skipped session before linking. Rejecting a candidate hides it
+until matching inputs change. Notes, titles, and ordering do not reset rejections;
+manual search can still find rejected recordings.
+
+**Copy this week** and **Copy session** create independent plans in a target week,
+preserving weekday/flexible placement, labels, targets, route association, and notes.
+They do not copy completion, recordings, or rejected candidates. Source revisions
+prevent copying an outdated week. Deleting a planned session preserves recorded
+activities; deleting a planned route clears its optional association.
+
+Tracks → Overview shows a recording's planned training session with a link back to
+its week. Browser Back/Forward and URLs such as
+`#training?week=2026-12-14&item=<id>` retain the selected week and session. Unsaved
+plan edits are protected during navigation.
+
+Training definitions, links, and rejections live in SQLite and should be included
+in database backups. FIT/GPX reimport preserves existing training associations and
+bumps linked item revisions so stale edits cannot overwrite newer state. Training
+mutations use same-origin protection, revision checks, and short retryable writes;
+derived ascent and comparisons run outside write transactions. Schema setup adds
+empty planner tables and does not fetch from Garmin or start a matching worker.
+
+Local endpoints include `GET /api/training?week=YYYY-MM-DD`, training item CRUD under
+`/api/training/items`, and per-item `/suggestions`, `/activities`, `/rejections`,
+`/order`, and `/copy`. Whole-week copying uses
+`POST /api/training/weeks/{monday}/copy`; reverse associations use
+`GET /api/track/{id}/training`. Editing, linking, deleting, and copying existing
+items require their current revision. Week copies require the source item revision
+map. The initial planner has no structured interval builder, recurring schedules,
+automatic plan generation, or Garmin publishing.

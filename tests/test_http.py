@@ -100,6 +100,44 @@ class HTTPTests(TemporaryLibrary, unittest.TestCase):
         self.assertEqual(self.request('/api/track/indoor/preview')[1]['segments'],[])
         self.assertEqual(self.request('/api/track/missing/preview')[0],404)
 
+    def test_training_calendar_mutations_links_and_same_origin(self):
+        code,week,_=self.request('/api/training?week=2025-12-29')
+        self.assertEqual(code,200);self.assertEqual(week['items'],[])
+        self.assertIn('ski_touring',week['sports']);self.assertIn('cross_country_skating',week['sports'])
+        payload={'title':'Endurance session','sport':'cycling','week_start':'2025-12-29','scheduled_date':'2026-01-01','duration_s':3600,'labels':['endurance']}
+        self.assertEqual(self.request('/api/training/items','POST',payload,{'Origin':'https://untrusted.invalid'})[0],403)
+        self.assertEqual(self.request('/api/training/items','POST',payload,{'Host':'untrusted.invalid'})[0],403)
+        code,item,_=self.request('/api/training/items','POST',payload)
+        self.assertEqual(code,201);iid=item['id']
+        base='/api/training/items/'+iid
+        suggestions=self.request(base+'/suggestions')[1]
+        self.assertEqual([a['id'] for a in suggestions['items']],['sample'])
+        code,linked,_=self.request(base+'/activities','PUT',{'revision':item['revision'],'activity_ids':['sample']})
+        self.assertEqual(code,200);self.assertEqual(linked['status'],'completed')
+        self.assertEqual(self.request('/api/track/sample/training')[1]['item']['id'],iid)
+        self.assertEqual(self.request(base,'PUT',{'revision':item['revision'],'notes':'stale'})[0],409)
+        self.assertEqual(self.request(base+'/activities','PUT',{'revision':linked['revision'],'activity_ids':[]},{'Origin':'https://untrusted.invalid'})[0],403)
+        copied=self.request(base+'/copy','POST',{'revision':linked['revision'],'week_start':'2026-01-05'})[1]
+        self.assertEqual(self.request('/api/training/items/'+copied['copied'][0])[1]['status'],'planned')
+        self.assertEqual(self.request(base,'DELETE',{'revision':linked['revision']})[0],200)
+        self.assertIsNone(self.request('/api/track/sample/training')[1]['item'])
+        self.assertEqual(self.request('/api/training?week=not-a-date')[0],400)
+        self.assertEqual(self.request('/api/track/missing/training')[0],404)
+
+    def test_training_json_import_requires_preview_and_same_origin(self):
+        document={'sessions':[{'title':'Easy run','sport':'running','date':'2026-12-15','duration_minutes':45}]}
+        path='/api/training/import'
+        self.assertEqual(self.request(path+'/preview','POST',document,{'Origin':'https://untrusted.invalid'})[0],403)
+        code,preview,_=self.request(path+'/preview','POST',document)
+        self.assertEqual(code,200);self.assertTrue(preview['valid'])
+        self.assertEqual(self.request('/api/training?week=2026-12-14')[1]['items'],[])
+        self.assertEqual(self.request(path,'POST',document)[0],400)
+        body={**document,'preview_token':preview['preview_token']}
+        self.assertEqual(self.request(path,'POST',body,{'Host':'untrusted.invalid'})[0],403)
+        code,result,_=self.request(path,'POST',body)
+        self.assertEqual(code,201);self.assertEqual(result['created_count'],1)
+        self.assertEqual(self.request('/api/training?week=2026-12-14')[1]['items'][0]['duration_s'],2700)
+
     def test_activity_sport_edit_requires_same_origin_and_current_revision(self):
         code,metadata,_=self.request('/api/track/sample/metadata')
         self.assertEqual(code,200)

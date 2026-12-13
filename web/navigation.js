@@ -2,17 +2,19 @@
 // Keep native Back/Forward meaningful across views and recorded activity selections.
 window.navigationUI=(()=>{
   history.scrollRestoration="manual";
-  const views=new Set(["summary","heat","tracks","routes","segments","categories","destinations"]);
-  let current=null,initialized=false,restoring=false,coalesceTrack=false,restoreVersion=0;
+  const views=new Set(["summary","training","heat","tracks","routes","segments","categories","destinations"]);
+  let current=null,initialized=false,restoring=false,coalesceTrack=false,coalesceTraining=false,restoreVersion=0;
   function fromURL(){
     const [path,query=""]=location.hash.slice(1).split("?"),[view,activity]=path.split("/");
     const params=new URLSearchParams(query);
     let activityId=null;try{activityId=view==="tracks"&&activity?decodeURIComponent(activity):null;}catch(error){}
     return {view:views.has(view)?view:"summary",activityId,
-      category:{mode:params.get("mode") || "pending",offset:Number(params.get("offset")) || 0,scrollTop:0},index:0};
+      category:{mode:params.get("mode") || "pending",offset:Number(params.get("offset")) || 0,scrollTop:0},
+      training:{week:params.get("week"),itemId:params.get("item"),scrollTop:0},index:0};
   }
   function url(state){
     if(state.view==="tracks"&&state.activityId)return "#tracks/"+encodeURIComponent(state.activityId);
+    if(state.view==="training"){const params=new URLSearchParams();if(state.training?.week)params.set("week",state.training.week);if(state.training?.itemId)params.set("item",state.training.itemId);return "#training"+(params.size?"?"+params:"");}
     if(state.view==="categories")return "#categories?"+new URLSearchParams({mode:state.category.mode,offset:state.category.offset});
     return "#"+state.view;
   }
@@ -22,15 +24,18 @@ window.navigationUI=(()=>{
   function remember(){
     if(!current)return;
     const category=current.view==="categories"?window.categoryUI?.navigationState():current.category;
-    write({...current,category:category || current.category},true);
+    const training=current.view==="training"?window.trainingUI?.navigationState():current.training;
+    write({...current,category:category || current.category,training:training || current.training},true);
   }
   function viewChanged(view,activityId){
     if(!initialized||restoring||!views.has(view)||current.view===view)return;
     remember();
     const category=view==="categories"?(window.categoryUI?.navigationState() || current.category):current.category;
-    write({...current,view,activityId:view==="tracks"?activityId:null,category,index:current.index+1});
+    const training=view==="training"?(window.trainingUI?.navigationState() || current.training):current.training;
+    write({...current,view,activityId:view==="tracks"?activityId:null,category,training,index:current.index+1});
     coalesceTrack=view==="tracks";
-    queueMicrotask(()=>coalesceTrack=false);
+    coalesceTraining=view==="training";
+    queueMicrotask(()=>{coalesceTrack=false;coalesceTraining=false;});
   }
   function trackChanged(activityId){
     if(!initialized||restoring||current.view!=="tracks"||current.activityId===activityId)return;
@@ -43,11 +48,23 @@ window.navigationUI=(()=>{
     if(current.category.mode===mode&&current.category.offset===offset)return;
     remember();write({...current,category:{mode,offset,scrollTop:0},index:current.index+1});
   }
+  function trainingChanged(week,itemId){
+    if(!initialized||restoring||current.view!=="training")return;
+    if(current.training?.week===week&&current.training?.itemId===itemId)return;
+    const replace=coalesceTraining||!current.training?.week;
+    if(!replace)remember();
+    write({...current,training:{week,itemId,scrollTop:0},index:current.index+(replace?0:1)},replace);
+  }
   async function restore(target){
     const previous=current,version=++restoreVersion;
     restoring=true;
     try{
+      if(window.trainingUI&&!window.trainingUI.allowNavigate(target.view)){
+        if(previous&&target.index!==previous.index)history.go(previous.index-target.index);
+        return;
+      }
       if(target.view==="categories")window.categoryUI?.restoreNavigation(target.category);
+      if(target.view==="training")window.trainingUI?.restoreNavigation(target.training);
       if(!switchView(target.view)){
         if(previous&&target.index!==previous.index)history.go(previous.index-target.index);
         return;
@@ -74,7 +91,7 @@ window.navigationUI=(()=>{
     initialized=true;
     let target=history.state?.garminNavigation;
     if(!target||!views.has(target.view))target=fromURL();
-    target={...target,category:target.category || {mode:"pending",offset:0,scrollTop:0}};
+    target={...target,category:target.category || {mode:"pending",offset:0,scrollTop:0},training:target.training || {week:null,itemId:null,scrollTop:0}};
     write(target,true);
     if(target.view!=="summary")restore(target);
   }
@@ -85,5 +102,5 @@ window.navigationUI=(()=>{
   });
   window.addEventListener("pagehide",()=>{if(initialized)remember();});
   if(window.activityDataReady)ready();
-  return {ready,viewChanged,trackChanged,categoryChanged};
+  return {ready,viewChanged,trackChanged,categoryChanged,trainingChanged};
 })();

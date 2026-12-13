@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Garmin Activity Library training import v1",
+  "description": "Planned sessions accepted by Training → Import JSON. The UI accepts a session, an array, or a document. API clients use the document form. A flexible session needs a Monday week_start from the session, document, or selected UI week. Server validation additionally checks dates, available sports, active compatible categories, label dimensions, and existing routes. No JSON-LD processing is performed.",
+  "oneOf": [
+    {"$ref": "#/$defs/document"},
+    {"$ref": "#/$defs/session"},
+    {"$ref": "#/$defs/sessions"}
+  ],
+  "$defs": {
+    "date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "optionalDate": {
+      "anyOf": [{"$ref": "#/$defs/date"}, {"type": "null"}, {"const": ""}]
+    },
+    "positiveTarget": {
+      "type": ["number", "null"],
+      "exclusiveMinimum": 0
+    },
+    "sessions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {"$ref": "#/$defs/session"}
+    },
+    "document": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessions"],
+      "properties": {
+        "version": {"const": 1},
+        "week_start": {
+          "$ref": "#/$defs/date",
+          "description": "Default Monday for flexible sessions. The UI supplies its selected week if omitted."
+        },
+        "sessions": {"$ref": "#/$defs/sessions"},
+        "preview_token": {
+          "type": "string",
+          "minLength": 1,
+          "description": "API confirmation only: use the token returned by the preview endpoint."
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "sport"],
+      "properties": {
+        "title": {"type": "string", "pattern": "\\S", "description": "1–160 characters after trimming whitespace."},
+        "sport": {"type": "string", "pattern": "\\S", "description": "An available activity type, e.g. running, cycling, ski_touring, or cross_country_skating. Spaces, hyphens and case are normalized when possible."},
+        "date": {"$ref": "#/$defs/optionalDate", "description": "Planned date. Omit or set null for a flexible session."},
+        "scheduled_date": {"$ref": "#/$defs/optionalDate", "description": "Native alias of date; use only one."},
+        "week_start": {"$ref": "#/$defs/date", "description": "Monday for a flexible session. A dated session derives its week from its date."},
+        "duration_minutes": {"$ref": "#/$defs/positiveTarget", "description": "Target duration in minutes."},
+        "duration_s": {"$ref": "#/$defs/positiveTarget", "description": "Native target duration in seconds; alternative to duration_minutes."},
+        "distance_km": {"$ref": "#/$defs/positiveTarget", "description": "Target distance in kilometres."},
+        "distance_m": {"$ref": "#/$defs/positiveTarget", "description": "Native target distance in metres; alternative to distance_km."},
+        "ascent_m": {"type": ["number", "null"], "minimum": 0, "description": "Target ascent in metres."},
+        "notes": {"type": "string", "maxLength": 20000},
+        "categories": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "\\S"},
+          "description": "Existing active category names compatible with the sport, matched without case sensitivity. Must resolve to distinct IDs. At most one purpose and one intensity."
+        },
+        "labels": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1},
+          "description": "Existing category IDs, as an alternative to category names."
+        },
+        "route_id": {"type": ["string", "null"], "description": "An existing planned route ID; null or empty means no route."}
+      },
+      "allOf": [
+        {"not": {"required": ["date", "scheduled_date"]}},
+        {"not": {"required": ["duration_minutes", "duration_s"]}},
+        {"not": {"required": ["distance_km", "distance_m"]}},
+        {"not": {"required": ["categories", "labels"]}}
+      ]
+    }
+  }
+}
