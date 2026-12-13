@@ -7,20 +7,24 @@ from garmin_library.network_coverage import aggregate_dirty, refresh_publication
 from garmin_library.network_maps import build_generation, request_json
 from garmin_library.network_matching import process_activity_job
 from garmin_library.network_cleanup import maintain_network_storage
+from garmin_library.transactions import TransactionCancelled, is_busy, write_transaction
 
 LOG=logging.getLogger(__name__)
 
 
 def network_worker(context,stop):
-    with closing(context.connect()) as db:
-        db.execute("UPDATE network_jobs SET status='pending' WHERE status='processing'")
-        db.execute("UPDATE network_generations SET status='queued' WHERE status='building'")
-        db.commit()
+    recover=True
     last_cleanup=0
     while not stop.is_set():
         generation=None
         try:
             with closing(context.connect()) as db:
+                if recover:
+                    def resume(connection):
+                        connection.execute("UPDATE network_jobs SET status='pending',error=NULL WHERE status='processing'")
+                        connection.execute("UPDATE network_generations SET status='queued' WHERE status='building'")
+                    write_transaction(db,'coverage.resume',resume,stop=stop)
+                    recover=False
                 state=db.execute('SELECT * FROM network_state WHERE id=1').fetchone()
                 if state['status']=='unconfigured':
                     if time.monotonic()-last_cleanup>60:
@@ -34,7 +38,9 @@ def network_worker(context,stop):
                 build_generation(context,generation,stop)
                 continue
             with closing(context.connect()) as db:
-                if aggregate_dirty(db):continue
+                if aggregate_dirty(db):
+                    stop.wait(.01)
+                    continue
                 refresh_publication(db)
                 pending=db.execute("SELECT 1 FROM network_jobs j JOIN network_generations g ON g.id=j.generation WHERE j.status='pending' AND g.status IN ('matching','published') LIMIT 1").fetchone()
             if time.monotonic()-last_cleanup>60:
@@ -47,12 +53,24 @@ def network_worker(context,stop):
                     stop.wait(5);continue
                 if process_activity_job(context,stop):continue
             stop.wait(2)
+        except TransactionCancelled:
+            return
         except Exception as error:
-            LOG.exception('Network coverage processing failed')
-            with closing(context.connect()) as db:
-                if generation:
-                    db.execute("UPDATE network_generations SET status='failed',error=? WHERE id=? AND status!='cancelled'",(str(error)[:500],generation))
-                    db.execute("UPDATE network_state SET status='failed',error=? WHERE staging_generation=?",(str(error)[:500],generation))
-                else:db.execute("UPDATE network_state SET status='failed',error=? WHERE id=1",(str(error)[:500],))
-                db.commit()
+            recover=True
+            if is_busy(error):
+                LOG.warning('Coverage worker waiting for database; generation=%s',generation)
+            else:
+                LOG.exception('Network coverage processing failed')
+                try:
+                    with closing(context.connect()) as db:
+                        def report(connection):
+                            if generation:
+                                connection.execute("UPDATE network_generations SET status='failed',error=? WHERE id=? AND status!='cancelled'",('Coverage processing failed.',generation))
+                                connection.execute("UPDATE network_state SET status='failed',error=? WHERE staging_generation=?",('Coverage processing failed.',generation))
+                            else:connection.execute("UPDATE network_state SET status='failed',error='Coverage processing failed.' WHERE id=1")
+                        write_transaction(db,'coverage.failure',report,job_id=generation,stop=stop)
+                except TransactionCancelled:
+                    return
+                except Exception:
+                    LOG.warning('Could not record coverage failure; worker will retry')
             stop.wait(3)

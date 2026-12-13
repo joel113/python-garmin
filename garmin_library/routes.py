@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from garmin_library.activities import temperature_value
 from garmin_library.errors import AppError
 from garmin_library.geometry import distance_between
+from garmin_library.transactions import operation, write_transaction
 
 ROUTE_UPLOAD_LIMIT = 25 * 1024 * 1024
 ROUTE_POINT_LIMIT = 200_000
@@ -159,46 +160,44 @@ def attach_route(db, cid, rid):
     return True
 
 
+@operation('routes.upload')
 def store_planned_route(context, db, content, filename, cid=None):
     if not filename.lower().endswith(".gpx"):
         raise AppError(400, "Choose a .gpx file.")
     parsed = parse_planned_gpx(content, filename)
     digest = hashlib.sha256(content).hexdigest()
-    created_path = None
-    db.execute("BEGIN IMMEDIATE")
+    # Persist the immutable original before requesting SQLite's write lock.
+    # A duplicate or rolled-back upload removes only its newly allocated file.
+    rid=str(uuid.uuid4())
+    folder=route_storage_dir(context)
+    folder.mkdir(parents=True,exist_ok=True)
+    created_path=folder/(rid+'.gpx')
+    keep_file=False
+    allocated=False
     try:
-        if cid:
-            collection_detail(db, cid)
-        existing = db.execute("SELECT id FROM planned_routes WHERE source_hash=?", (digest,)).fetchone()
-        if existing:
-            rid, duplicate = existing["id"], True
-        else:
-            rid, duplicate = str(uuid.uuid4()), False
-            folder = route_storage_dir(context)
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / (rid + ".gpx")
-            with path.open("xb") as stream:
-                created_path = path
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            db.execute("""INSERT INTO planned_routes(id,source_hash,stored_filename,original_filename,name,sport,
-                distance_m,ascent_m,elevation_coverage,point_count) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (rid, digest, path.name, filename, parsed["name"], parsed["sport"], parsed["distance_m"],
-                 parsed["ascent_m"], parsed["elevation_coverage"], parsed["point_count"]))
-            db.executemany("INSERT INTO planned_route_points VALUES(?,?,?,?,?,?)",
-                           [(rid, part_index, seq, *point) for part_index, part in enumerate(parsed["parts"]) for seq, point in enumerate(part)])
-            db.executemany("INSERT INTO planned_route_waypoints VALUES(?,?,?,?,?,?)",
-                           [(rid, seq, *point) for seq, point in enumerate(parsed["waypoints"])])
-        attached = attach_route(db, cid, rid) if cid else False
-        result = {"route": planned_route_detail(db, rid), "duplicate": duplicate, "attached": attached}
-        db.commit()
+        with created_path.open('xb') as stream:
+            allocated=True
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        point_values=[(rid,part_index,seq,*point) for part_index,part in enumerate(parsed['parts']) for seq,point in enumerate(part)]
+        waypoint_values=[(rid,seq,*point) for seq,point in enumerate(parsed['waypoints'])]
+        def persist(connection):
+            if cid:collection_detail(connection,cid)
+            existing=connection.execute('SELECT id FROM planned_routes WHERE source_hash=?',(digest,)).fetchone()
+            target=existing['id'] if existing else rid
+            if existing is None:
+                connection.execute("INSERT INTO planned_routes(id,source_hash,stored_filename,original_filename,name,sport,distance_m,ascent_m,elevation_coverage,point_count) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (rid,digest,created_path.name,filename,parsed['name'],parsed['sport'],parsed['distance_m'],parsed['ascent_m'],parsed['elevation_coverage'],parsed['point_count']))
+                connection.executemany('INSERT INTO planned_route_points VALUES(?,?,?,?,?,?)',point_values)
+                connection.executemany('INSERT INTO planned_route_waypoints VALUES(?,?,?,?,?,?)',waypoint_values)
+            attached=attach_route(connection,cid,target) if cid else False
+            return {'route':planned_route_detail(connection,target),'duplicate':existing is not None,'attached':attached}
+        result=write_transaction(db,'routes.upload',persist,job_id=rid)
+        keep_file=not result['duplicate']
         return result
-    except Exception:
-        db.rollback()
-        if created_path is not None:
-            created_path.unlink(missing_ok=True)
-        raise
+    finally:
+        if allocated and not keep_file:created_path.unlink(missing_ok=True)
 
 
 def planned_route_geometry(db, rid, preview=False):

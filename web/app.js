@@ -6,7 +6,7 @@ const hours = value => (number(value)/3600).toLocaleString(undefined,{maximumFra
 const date = value => value ? new Date(value).toLocaleDateString() : "Unknown date";
 const sportName = value => (value || "Unspecified").replaceAll("_"," ");
 const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let activities=[], selected=null, heatVersion=0, trackVersion=0;
+let activities=[], selected=null, heatVersion=0, trackVersion=0, viewVersion=0;
 const maps={}, layers={};
 let trackSegmentData=[], trackSegmentPoll=null, trackSegmentRequest=0;
 let trackCoordinates=[],trackSpeedData=null,trackTemperatureData=null,trackSpeedRequest=0;
@@ -37,30 +37,35 @@ function getMap(id) {
   maps[id].invalidateSize();
   return maps[id];
 }
+function categoryMatches(activity,selector) {
+  const value=$(selector)?.value || "all";
+  return value==="all" || (value==="uncategorized" ? !(activity.categories || []).length : (activity.categories || []).some(c=>c.id===value));
+}
 function summary() {
-  const distance=activities.reduce((s,a)=>s+number(a.distance_m),0);
-  const duration=activities.reduce((s,a)=>s+number(a.duration_s),0);
-  const withGPS=activities.filter(a=>a.has_track).length;
-  $("#cards").innerHTML=[["Activities",activities.length.toLocaleString()],["Total distance",km(distance)],["Recorded time",hours(duration)],["Activities with GPS",withGPS.toLocaleString()]].map(([label,value])=>'<div class="card"><div class="card-label">'+label+'</div><div class="card-value">'+value+'</div></div>').join("");
-  const dates=activities.map(a=>a.start_time).filter(Boolean).sort();
+  const summaryActivities=activities.filter(a=>categoryMatches(a,"#summary-category"));
+  const distance=summaryActivities.reduce((s,a)=>s+number(a.distance_m),0);
+  const duration=summaryActivities.reduce((s,a)=>s+number(a.duration_s),0);
+  const withGPS=summaryActivities.filter(a=>a.has_track).length;
+  $("#cards").innerHTML=[["Activities",summaryActivities.length.toLocaleString()],["Total distance",km(distance)],["Recorded time",hours(duration)],["Activities with GPS",withGPS.toLocaleString()]].map(([label,value])=>'<div class="card"><div class="card-label">'+label+'</div><div class="card-value">'+value+'</div></div>').join("");
+  const dates=summaryActivities.map(a=>a.start_time).filter(Boolean).sort();
   $("#date-range").textContent=dates.length ? date(dates[0])+" – "+date(dates.at(-1)) : "Import activities to see your statistics.";
   const sports=new Map();
-  for (const a of activities) {
+  for (const a of summaryActivities) {
     const key=a.sport || "Unspecified", s=sports.get(key) || {count:0,distance:0};
     s.count++; s.distance+=number(a.distance_m); sports.set(key,s);
   }
-  $("#sports").innerHTML=[...sports].sort((a,b)=>b[1].count-a[1].count).map(([key,s])=>'<div class="sport-row"><div class="row-heading"><strong>'+escape(sportName(key))+'</strong><span>'+s.count+' · '+km(s.distance)+'</span></div><div class="bar"><span style="width:'+(100*s.count/activities.length)+'%"></span></div></div>').join("") || '<p class="muted">No activities yet.</p>';
+  $("#sports").innerHTML=[...sports].sort((a,b)=>b[1].count-a[1].count).map(([key,s])=>'<div class="sport-row"><div class="row-heading"><strong>'+escape(sportName(key))+'</strong><span>'+s.count+' · '+km(s.distance)+'</span></div><div class="bar"><span style="width:'+(100*s.count/Math.max(1,summaryActivities.length))+'%"></span></div></div>').join("") || '<p class="muted">No activities yet.</p>';
   $("#recent").replaceChildren();
-  for (const a of activities.slice(0,8)) {
+  for (const a of summaryActivities.slice(0,8)) {
     const button=document.createElement("button"); button.className="recent-row";
     button.textContent=date(a.start_time)+" · "+sportName(a.sport)+" · "+km(a.distance_m);
     button.onclick=()=>{switchView("tracks"); showTrack(a.id);};
     $("#recent").append(button);
   }
   $("#sport-filter").replaceChildren(new Option("All sports","all"));
-  [...sports.keys()].sort().forEach(key=>$("#sport-filter").add(new Option(sportName(key),key)));
+  [...new Set(activities.map(a=>a.sport || "Unspecified"))].sort().forEach(key=>$("#sport-filter").add(new Option(sportName(key),key)));
   $("#compare-sport").replaceChildren(new Option("All sports","all"));
-  [...sports.keys()].sort().forEach(key=>$("#compare-sport").add(new Option(sportName(key),key)));
+  [...new Set(activities.map(a=>a.sport || "Unspecified"))].sort().forEach(key=>$("#compare-sport").add(new Option(sportName(key),key)));
   populateComparisonPeriods();
   if (window.segmentUI) window.segmentUI.setSports();
   if (window.destinationUI) window.destinationUI.setSports();
@@ -132,6 +137,7 @@ function renderComparison() {
   const totals=keys.map(()=>({count:0,distance:0,duration:0}));
   let undated=0;
   for (const activity of activities) {
+    if (!categoryMatches(activity,"#summary-category")) continue;
     if (sport!=="all" && (activity.sport || "Unspecified")!==sport) continue;
     const date=comparisonDate(activity.start_time);
     if (!date) { undated++; continue; }
@@ -156,12 +162,16 @@ function renderComparison() {
 }
 function renderList() {
   const query=$("#search").value.toLowerCase();
-  const filtered=activities.filter(a=>(a.start_time+" "+a.sport+" "+a.id).toLowerCase().includes(query));
+  const filtered=activities.filter(a=>categoryMatches(a,"#tracks-category") && (a.start_time+" "+a.sport+" "+a.id).toLowerCase().includes(query));
   const fragment=document.createDocumentFragment();
   for (const a of filtered) {
     const button=document.createElement("button");
     button.className="activity"+(a.id===selected ? " active":"");
     button.innerHTML="<strong>"+escape(date(a.start_time))+" · "+escape(sportName(a.sport))+"</strong><span class='small'>"+escape(km(a.distance_m))+" · "+escape(a.id)+(a.has_track ? "" : " · No GPS")+"</span>";
+    const tags=document.createElement("span");tags.className="category-badges";
+    for(const category of a.categories || []){const badge=document.createElement("span");badge.className="category-badge";badge.textContent=category.name;tags.append(badge);}
+    if(a.category_suggestions_pending){const pending=document.createElement("span");pending.className="category-pending";pending.textContent="Suggestions to review";tags.append(pending);}
+    if(tags.childElementCount)button.append(tags);
     const medals=document.createElement("span");medals.className="activity-medals";
     for(const rank of [1,2,3]) {
       const awards=(a.medals || []).filter(m=>m.rank===rank);
@@ -180,8 +190,14 @@ function renderList() {
   if (!filtered.length) { const empty=document.createElement("p"); empty.className="empty"; empty.textContent="No activities found."; fragment.append(empty); }
   $("#activities").replaceChildren(fragment);
 }
+function renderTrackOverview(activity,id) {
+  const facts=[["Date",activity?date(activity.start_time):"Unknown"],["Sport",activity?sportName(activity.sport):"—"],
+    ["Distance",activity?km(activity.distance_m):"—"],["Duration",activity?hours(activity.duration_s):"—"],["Activity ID",id]];
+  $("#track-overview").innerHTML=facts.map(([label,value])=>'<div class="track-fact"><dt>'+escape(label)+'</dt><dd>'+escape(value)+'</dd></div>').join("");
+}
 async function showTrack(id) {
-  const version=++trackVersion; selected=id; renderList();
+  if(window.categoryUI && !window.categoryUI.allowNavigate("new-track"))return false;
+  const version=++trackVersion; selected=id; window.navigationUI?.trackChanged(id);renderList();
   trackExplorationData=null;trackExplorationRequest++;
   clearTrackExploration();
   trackSpeedRequest++;trackCoordinates=[];trackSpeedData=null;trackTemperatureData=null;
@@ -191,8 +207,10 @@ async function showTrack(id) {
   if(layers.trackSegments) layers.trackSegments.clearLayers();
   if(layers.trackSegmentFocus) layers.trackSegmentFocus.clearLayers();
   $("#track-details").hidden=false;
+  window.activityEditUI?.show(id);
+  window.categoryUI?.showTrack(id);
   const activity=activities.find(a=>a.id===id);
-  $("#track-overview").textContent=activity ? date(activity.start_time)+" · "+sportName(activity.sport)+" · "+km(activity.distance_m)+" · "+hours(activity.duration_s)+" · Activity "+id : "Activity "+id;
+  renderTrackOverview(activity,id);
   loadTrackEquipment(id,version);
   loadTrackExploration(id,version);
   $("#track-segment-results").replaceChildren();
@@ -206,7 +224,7 @@ async function showTrack(id) {
     if (layers.track) { map.removeLayer(layers.track); layers.track=null; }
     const points=await getJSON("/api/track/"+encodeURIComponent(id));
     if (version!==trackVersion) return;
-    if (!points.length) { $("#track-status").textContent="This activity has no GPS track."; return; }
+    if (!points.length) { $("#track-status").textContent="This activity has no GPS track."; return true; }
     trackCoordinates=points;
     renderTrackRoute();
     map.invalidateSize(); map.fitBounds(layers.track.getBounds(),{padding:[24,24],maxZoom:16});
@@ -214,6 +232,7 @@ async function showTrack(id) {
     const a=activities.find(a=>a.id===id);
     $("#track-status").textContent=a ? date(a.start_time)+" · "+sportName(a.sport)+" · "+km(a.distance_m)+" · "+hours(a.duration_s) : id;
   } catch(error) { $("#track-status").textContent="Could not load this route."; report(error); }
+  return true;
 }
 function clearTrackExploration() {
   if(layers.trackExploration){layers.trackExploration.remove();layers.trackExploration=null;}
@@ -232,6 +251,7 @@ async function loadTrackExploration(id,version) {
   const request=++trackExplorationRequest,geometry=$("#track-show-new-paths").checked;
   $("#track-exploration-status").textContent="Loading newly explored paths…";
   $("#track-exploration-summary").textContent="";
+  $("#track-exploration-note").textContent="";
   try {
     const data=await getJSON("/api/track/"+encodeURIComponent(id)+"/exploration"+(geometry?"?geometry=1":""));
     if(version!==trackVersion||request!==trackExplorationRequest)return;
@@ -247,7 +267,9 @@ async function loadTrackExploration(id,version) {
     if(data.outside_coverage)notes.push("Parts of this track extend outside installed map coverage.");
     if(data.unmatched_points)notes.push(data.unmatched_points+" GPS samples are unmatched; unknown paths are not counted as new.");
     if(data.new_percent!=null)notes.push("Repeated laps and return journeys count once. Magenta highlights matched paths first recorded in this library.");
-    $("#track-exploration-status").textContent=notes.filter(Boolean).join(" ");
+    $("#track-exploration-status").textContent=data.new_percent==null?data.message:
+      data.status==="provisional"?"Provisional estimate · some history or map coverage is incomplete.":"First recorded paths across your cycling and running history.";
+    $("#track-exploration-note").textContent=notes.filter(Boolean).join(" ");
     drawTrackExploration();
   } catch(error) {
     if(version!==trackVersion||request!==trackExplorationRequest)return;
@@ -529,8 +551,12 @@ async function showHeat() {
   } catch(error) { $("#heat-status").textContent="Could not load routes."; report(error); }
 }
 function switchView(view) {
+  if(window.categoryUI && !window.categoryUI.allowNavigate(view))return false;
   if(window.routesUI && !window.routesUI.allowNavigate(view)) return false;
   if (window.segmentUI && !window.segmentUI.allowNavigate(view)) return false;
+  const viewRequest=++viewVersion;
+  window.navigationUI?.viewChanged(view,selected);
+  if(window.categoryUI && view!=="categories") window.categoryUI.hide();
   if(window.routesUI && view!=="routes") window.routesUI.hide();
   if(window.destinationUI && view!=="destinations") window.destinationUI.hide();
   clearTimeout(trackSegmentPoll);
@@ -539,15 +565,18 @@ function switchView(view) {
   document.querySelectorAll(".view").forEach(section=>section.hidden=section.id!==view);
   document.querySelectorAll("[data-view]").forEach(button=>{if(button.dataset.view===view) button.setAttribute("aria-current","page"); else button.removeAttribute("aria-current");});
   requestAnimationFrame(()=>{
+    if(viewRequest!==viewVersion)return;
     try {
       if (view==="heat") showHeat();
       if (view==="segments") window.segmentUI.show();
       if (view==="destinations") window.destinationUI.show();
       if (view==="routes") window.routesUI.show();
+      if (view==="categories") window.categoryUI?.show();
       if (view==="tracks") {
         getMap("map");
         if (!selected) { const first=activities.find(a=>a.has_track); if (first) showTrack(first.id); }
         else {
+          window.categoryUI?.refreshTrack(selected);
           loadTrackSegments(selected,trackVersion);
           if(window.routeMatchUI) window.routeMatchUI.show("track",selected,getMap("map"));
         }
@@ -565,4 +594,27 @@ $("#track-color-speed").onchange=()=>{if($("#track-color-speed").checked) $("#tr
 $("#track-color-temperature").onchange=()=>{if($("#track-color-temperature").checked) $("#track-color-speed").checked=false;loadTrackSpeed();};
 $("#compare-unit").onchange=populateComparisonPeriods;
 ["#compare-sport","#compare-a","#compare-b"].forEach(selector=>$(selector).onchange=renderComparison);
-getJSON("/api/activities").then(data=>{activities=data; summary(); renderList();}).catch(error=>{ $("#date-range").textContent="Activity data could not be loaded. Restart the server and refresh."; report(error); });
+$("#tracks-category").onchange=renderList;
+$("#summary-category").onchange=()=>{const sport=$("#compare-sport").value;summary();$("#compare-sport").value=sport;renderComparison();};
+let activityListRequest=0;
+async function reloadActivities() {
+  const request=++activityListRequest;
+  const filter=$("#sport-filter").value,compare=$("#compare-sport").value;
+  const data=await getJSON("/api/activities");
+  if(request!==activityListRequest)return;
+  activities=data;window.categoryUI?.populateFilters();summary();renderList();
+  if([...$("#sport-filter").options].some(option=>option.value===filter))$("#sport-filter").value=filter;
+  if([...$("#compare-sport").options].some(option=>option.value===compare))$("#compare-sport").value=compare;
+  renderComparison();
+  if(selected&&activities.some(activity=>activity.id===selected)){
+    const activity=activities.find(item=>item.id===selected);
+    renderTrackOverview(activity,selected);
+    window.categoryUI?.refreshTrack(selected);
+    $("#track-status").textContent=activity.has_track?date(activity.start_time)+" · "+sportName(activity.sport)+" · "+km(activity.distance_m)+" · "+hours(activity.duration_s):"This activity has no GPS track.";
+    loadTrackSegments(selected,trackVersion);
+    loadTrackExploration(selected,trackVersion);
+    loadTrackEquipment(selected,trackVersion);
+  }
+  window.activityDataReady=true;window.navigationUI?.ready();
+}
+reloadActivities().catch(error=>{ $("#date-range").textContent="Activity data could not be loaded. Restart the server and refresh."; report(error); });

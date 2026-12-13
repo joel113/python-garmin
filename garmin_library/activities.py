@@ -10,15 +10,15 @@ import xml.etree.ElementTree as ET
 
 import fitparse
 
+from garmin_library.activity_identity import filename_activity_id
 from garmin_library.errors import AppError
 from garmin_library.geometry import distance_between, gps_discontinuity, point_time
+from garmin_library.transactions import operation, write_transaction
 
 LOG = logging.getLogger(__name__)
 
 def activity_id(path: Path) -> str:
-    # Garmin-exported filenames commonly end in _<activity-id>.fit.
-    stem = path.stem
-    return stem.rsplit("_", 1)[-1] if "_" in stem else stem
+    return filename_activity_id(path)
 
 
 def activity_files(context):
@@ -175,6 +175,7 @@ def track_temperature_data(rows):
             "source": "recorded_temperature"}
 
 
+@operation('activities.import')
 def import_file(db: sqlite3.Connection, path: Path) -> bool:
     aid = activity_id(path)
     try:
@@ -210,28 +211,36 @@ def import_file(db: sqlite3.Connection, path: Path) -> bool:
                 points.append((aid, len(points), lat * 180 / 2**31, lon * 180 / 2**31,
                                str(record.get_value("timestamp") or ""), record.get_value("altitude"),
                                temperature_value(record.get_value("temperature"))))
-        old = db.execute("SELECT sport FROM activities WHERE id=?", (aid,)).fetchone()
-        # Snapshot under the writer lock so concurrent metadata refreshes cannot
-        # be lost when the activity and its cascading children are replaced.
-        db.execute("BEGIN IMMEDIATE")
-        workouts = db.execute("SELECT activity_id,payload_json,fetched_at,last_attempt_at,last_error FROM activity_workouts WHERE activity_id=?", (aid,)).fetchone()
-        db.execute("DELETE FROM activities WHERE id=?", (aid,))
-        db.execute("INSERT INTO activities(id,file_path,start_time,sport,duration_s,distance_m) VALUES(?,?,?,?,?,?)",
-                   (aid, str(Path("storage/activities") / path.name), str(meta["start_time"] or ""), meta["sport"], meta["duration_s"], meta["distance_m"]))
-        if workouts is not None:
-            db.execute("INSERT INTO activity_workouts(activity_id,payload_json,fetched_at,last_attempt_at,last_error) VALUES(?,?,?,?,?)", tuple(workouts))
-        db.executemany("INSERT INTO track_points(activity_id,seq,lat,lon,timestamp,altitude,temperature_c) VALUES(?,?,?,?,?,?,?)", points)
-        available = any(p[6] is not None for p in points)
-        db.execute("INSERT INTO activity_temperature_cache VALUES(?,?,?,?,?)",
-                   (aid, path.stat().st_size, path.stat().st_mtime_ns, "loaded" if available else "unavailable",
-                    None if available else "No recorded temperature data for this track."))
-        if points:
-            db.execute("INSERT INTO activity_bounds VALUES(?,?,?,?,?)", (aid,
-                       min(p[2] for p in points), max(p[2] for p in points),
-                       min(p[3] for p in points), max(p[3] for p in points)))
-        db.execute("UPDATE segments SET revision=revision+1,status='pending',error=NULL,progress_done=0,progress_total=0 WHERE sport IN (?,?)",
-                   (meta["sport"], old[0] if old else meta["sport"]))
-        db.commit()
+        fingerprint=(path.stat().st_size,path.stat().st_mtime_ns)
+        available=any(point[6] is not None for point in points)
+        bounds=(min(p[2] for p in points),max(p[2] for p in points),min(p[3] for p in points),max(p[3] for p in points)) if points else None
+        def persist(connection):
+            category_job=connection.execute('SELECT revision FROM category_jobs WHERE activity_id=?',(aid,)).fetchone()
+            categories=connection.execute('SELECT activity_id,revision,labels_json,reviewed_json,rejections_json,updated_at FROM activity_categories WHERE activity_id=?',(aid,)).fetchone()
+            old=connection.execute('SELECT sport FROM activities WHERE id=?',(aid,)).fetchone()
+            workouts=connection.execute('SELECT activity_id,payload_json,fetched_at,last_attempt_at,last_error FROM activity_workouts WHERE activity_id=?',(aid,)).fetchone()
+            edit=connection.execute('SELECT source_sport,sport,revision,updated_at FROM activity_sport_edits WHERE activity_id=?',(aid,)).fetchone()
+            effective_sport=edit['sport'] if edit is not None and edit['sport'] is not None else meta['sport']
+            connection.execute('DELETE FROM activities WHERE id=?',(aid,))
+            connection.execute('INSERT INTO activities(id,file_path,start_time,sport,duration_s,distance_m) VALUES(?,?,?,?,?,?)',
+                (aid,str(Path('storage/activities')/path.name),str(meta['start_time'] or ''),effective_sport,meta['duration_s'],meta['distance_m']))
+            if category_job is not None:
+                connection.execute('UPDATE category_jobs SET revision=? WHERE activity_id=?',(category_job['revision']+1,aid))
+            if categories is not None:
+                connection.execute('INSERT INTO activity_categories VALUES(?,?,?,?,?,?)',
+                    (aid,categories['revision']+1,categories['labels_json'],categories['reviewed_json'],categories['rejections_json'],categories['updated_at']))
+            if workouts is not None:
+                connection.execute('INSERT INTO activity_workouts(activity_id,payload_json,fetched_at,last_attempt_at,last_error) VALUES(?,?,?,?,?)',tuple(workouts))
+            if edit is not None:
+                connection.execute('INSERT INTO activity_sport_edits(activity_id,source_sport,sport,revision,updated_at) VALUES(?,?,?,?,?)',
+                    (aid,meta['sport'],edit['sport'],edit['revision']+1,edit['updated_at']))
+            else:
+                connection.execute('INSERT INTO activity_sport_edits(activity_id,source_sport,sport,revision) VALUES(?,?,NULL,1)',(aid,meta['sport']))
+            connection.executemany('INSERT INTO track_points(activity_id,seq,lat,lon,timestamp,altitude,temperature_c) VALUES(?,?,?,?,?,?,?)',points)
+            connection.execute('INSERT INTO activity_temperature_cache VALUES(?,?,?,?,?)',(aid,*fingerprint,'loaded' if available else 'unavailable',None if available else 'No recorded temperature data for this track.'))
+            if bounds is not None:connection.execute('INSERT INTO activity_bounds VALUES(?,?,?,?,?)',(aid,*bounds))
+            connection.execute("UPDATE segments SET revision=revision+1,status='pending',error=NULL,progress_done=0,progress_total=0 WHERE sport IN (?,?)",(effective_sport,old[0] if old else effective_sport))
+        write_transaction(db,'activities.import',persist,job_id=aid)
         return True
     except Exception:
         db.rollback()

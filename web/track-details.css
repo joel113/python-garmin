@@ -1,0 +1,102 @@
+/* Recorded-track details: a stable map dock with one scrolling panel. */
+#tracks > header {flex-wrap:wrap;gap:12px 20px}
+.track-heading h1 {margin:0}
+#tracks .track-options {gap:8px 12px;justify-content:flex-end;flex:1}
+#tracks .track-options .inline-control {font-size:12px;padding:5px 7px;border-radius:6px}
+#tracks .track-options .inline-control:has(input:checked) {background:#e4f3f3;color:#12636e}
+#garmin-fetch-status {margin:0 0 10px;line-height:1.5}
+
+.track-details {
+  display:flex;flex-direction:column;flex:0 1 340px;
+  height:38vh;min-height:230px;max-height:52%;
+  padding:0;overflow:hidden;margin-top:12px;
+  border:1px solid #d8e3e8;border-radius:12px;
+  box-shadow:0 2px 8px #172e3d06;
+}
+.track-details-header {padding:13px 18px 12px;flex-shrink:0;background:#fff}
+.track-details-title {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.track-details .track-details-title h2 {margin:0;font-size:15px;font-weight:700}
+.track-edit-shortcut,.track-subtle-button {
+  border:1px solid #d4e0e5;border-radius:7px;padding:5px 9px;
+  background:white;color:#42636b;font-size:12px;white-space:nowrap;
+}
+.track-edit-shortcut:hover,.track-subtle-button:hover {background:#edf7f7;border-color:#9bc6cb}
+.track-details button:focus-visible,.track-details summary:focus-visible,
+.track-detail-panel:focus-visible {outline:2px solid #087e8b;outline-offset:3px}
+#track-overview.track-facts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) minmax(100px,1.25fr);gap:10px 16px;margin:0}
+.track-fact {min-width:0}
+.track-fact dt {font-size:10px;letter-spacing:.045em;text-transform:uppercase;color:#7a8d99;margin-bottom:4px}
+.track-fact dd {font-size:14px;font-weight:650;color:#243544;margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.track-fact:last-child dd {font-size:12px;color:#637786;padding-top:2px}
+
+.track-detail-tabs {
+  display:flex;gap:4px;padding:0 14px;flex-shrink:0;overflow-x:auto;
+  background:#fff;border-top:1px solid #eff3f5;border-bottom:1px solid #dce5e9;
+}
+.track-detail-tabs [role="tab"] {
+  border:0;border-bottom:3px solid transparent;border-radius:0;
+  background:transparent;color:#718491;padding:11px 10px 9px;
+  font-size:12px;font-weight:600;white-space:nowrap;
+}
+.track-detail-tabs [role="tab"]:hover {color:#087e8b;background:#f5fafb}
+.track-detail-tabs [role="tab"][aria-selected="true"] {border-bottom-color:#087e8b;color:#087e8b}
+.track-details-body {flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;background:#f7fafb}
+.track-detail-panel {padding:14px 18px;min-width:0}
+.track-overview-grid {display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:14px;align-items:start}
+.track-detail-card {min-width:0;background:#fff;border:1px solid #dde7eb;border-radius:9px;padding:13px 14px}
+.track-card-heading,.track-panel-heading {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.track-details .track-card-heading h3,.track-details .track-panel-heading h3 {margin:0;font-size:13px;font-weight:650}
+.track-panel-heading {margin-bottom:10px;flex-wrap:wrap}
+.track-detail-panel > .small {margin:0 0 12px;line-height:1.6}
+.exploration-card {border-left:3px solid #b34aab}
+.exploration-value {margin:12px 0 7px;font-size:15px;font-weight:650;line-height:1.55;font-variant-numeric:tabular-nums;color:#2a414d}
+.exploration-card > .small {margin:0;line-height:1.6}
+.track-explanation {margin-top:10px;padding-top:9px;border-top:1px solid #edf2f4}
+.track-explanation summary {cursor:pointer;color:#617c88;font-size:11px}
+.track-explanation .small {line-height:1.65;margin:9px 0 0}
+.activity-editor-card > summary {cursor:pointer;display:flex;align-items:center;gap:10px;list-style:none;font-size:13px;font-weight:650}
+.activity-editor-card > summary::-webkit-details-marker {display:none}
+.activity-editor-card > summary .small {margin-left:auto;font-size:10px;font-weight:400}
+.activity-editor-card > summary::after {content:"+";font-size:17px;font-weight:400;color:#6d8794}
+.activity-editor-card[open] > summary::after {content:"−"}
+.activity-editor-card[open] > summary {margin-bottom:14px}
+#track-edit-form label {gap:7px}
+#track-edit-form select {width:100%;min-width:0}
+#track-edit-form .segment-actions {margin:12px 0 0;gap:7px}
+#track-edit-form .small {line-height:1.6;margin:10px 0 0}
+
+.track-detail-panel .route-match-panel {margin:0;border:0;padding:0}
+.track-details .track-segment-card {background:#fff;border:1px solid #dde7eb;border-radius:8px;margin:9px 0;padding:10px 12px}
+.track-details .track-segment-card:first-child {margin-top:0}
+.track-details .route-match-card {padding:10px;background:#fff}
+.track-details .route-match-card.selected {background:#f4f0fa}
+.track-details .route-match-card > button:not(.match-select) {padding:6px 9px;border:1px solid #d4e0e5;border-radius:6px;background:#fff;color:#42636b;font-size:12px}
+.track-details .segment-actions {gap:7px}
+.track-details .segment-actions button {font-size:12px;padding:7px 9px}
+.track-workout-list {margin:12px 0 0;padding:0;list-style:none;display:grid;gap:10px}
+.track-workout-list > li {padding:12px 14px;border:1px solid #dde7eb;border-radius:8px;background:#fff}
+.track-workout-list > li > strong {font-size:13px}
+.track-workout-list ul {padding-left:18px;margin:8px 0 0;color:#637786;font-size:12px;line-height:1.8}
+.track-details .equipment-tag {background:#eaf5f5;border-color:#cfe4e6;color:#236673;padding:4px 10px}
+
+@media(max-width:1100px) {
+  #tracks .track-options {flex-basis:100%;justify-content:flex-start}
+  .track-overview-grid {grid-template-columns:1fr}
+  .track-details {flex-basis:320px}
+}
+@media(max-width:650px) {
+  #tracks .track-layout {display:block;overflow:auto;overscroll-behavior:contain}
+  #tracks .activity-list {height:180px;margin-bottom:14px}
+  #tracks .track-map {display:flex;min-height:0}
+  #tracks .track-map > .map {flex:0 0 280px;min-height:280px}
+  .track-details {height:auto;max-height:none;min-height:0;flex:none;flex-shrink:0;margin-bottom:10px}
+  .track-details-header {padding:12px 13px}
+  #track-overview.track-facts {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .track-fact:last-child {grid-column:1/-1}
+  .track-detail-tabs {padding:0 8px}
+  .track-detail-tabs [role="tab"] {padding-left:8px;padding-right:8px;font-size:11px}
+  .track-details-body {max-height:340px;flex:0 1 auto}
+  .track-detail-panel {padding:12px 13px}
+  .track-details .route-match-card {flex-wrap:wrap}
+  .track-details .match-select {flex-basis:100%}
+}

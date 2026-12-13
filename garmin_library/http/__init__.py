@@ -6,7 +6,8 @@ from urllib.parse import quote, urlsplit
 import json
 
 from garmin_library.errors import AppError
-from garmin_library.http import activities, destinations, network_coverage, route_matching, routes, segments
+from garmin_library.transactions import operation
+from garmin_library.http import categories, activities, destinations, garmin, network_coverage, route_matching, routes, segments
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -19,8 +20,13 @@ class Handler(SimpleHTTPRequestHandler):
         server = args[2] if len(args) > 2 else kwargs["server"]
         super().__init__(*args, directory=str(server.context.settings.web_path), **kwargs)
 
+    @operation('http.get')
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path.startswith(('/api/categories', '/api/category-settings', '/api/category-analysis')) or (path.startswith('/api/track/') and path.endswith('/categories')):
+            return categories.handle(self,'GET')
+        if path=='/api/garmin/fetch':
+            return garmin.handle(self,'GET')
         if path.startswith("/api/network-coverage"):
             return network_coverage.handle(self, "GET")
         if path.startswith("/api/route-matching"):
@@ -46,8 +52,15 @@ class Handler(SimpleHTTPRequestHandler):
     def do_DELETE(self):
         self.mutation_request("DELETE")
 
+    @operation('http.mutation')
     def mutation_request(self, method):
         path = urlsplit(self.path).path
+        if path.startswith(('/api/categories', '/api/category-settings', '/api/category-analysis')) or (path.startswith('/api/track/') and path.endswith('/categories')):
+            return categories.handle(self,method)
+        if path.startswith('/api/track/'):
+            return activities.handle_mutation(self,method)
+        if path=='/api/garmin/fetch':
+            return garmin.handle(self,method)
         if path.startswith("/api/network-coverage"):
             return network_coverage.handle(self, method)
         if path.startswith("/api/route-matching"):

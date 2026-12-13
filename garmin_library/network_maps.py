@@ -9,6 +9,7 @@ from pathlib import Path
 
 from garmin_library.errors import AppError
 from garmin_library.network_geometry import split_way
+from garmin_library.transactions import operation, write_transaction
 
 CATALOG='https://download.geofabrik.de/index-v1.json'
 
@@ -129,6 +130,7 @@ def download_track_regions(context,generation,regions,stop,existing):
     return result
 
 
+@operation('coverage.import')
 def import_network(context,generation,source,stop):
     import osmium
     cache=context.settings.network_path/'generations'/generation/'node-cache'
@@ -137,12 +139,12 @@ def import_network(context,generation,source,stop):
         # Clear only the staged generation, yielding between bounded deletes.
         while True:
             if stop.is_set():return False
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT staging_generation FROM network_state WHERE id=1').fetchone()[0]!=generation:
-                db.rollback();return False
-            db.execute("UPDATE network_state SET phase='clearing previous network import' WHERE staging_generation=?",(generation,))
-            removed=db.execute('DELETE FROM network_sections WHERE id IN (SELECT id FROM network_sections WHERE generation=? LIMIT 1000)',(generation,)).rowcount
-            db.commit()
+            def clear(connection):
+                if connection.execute('SELECT staging_generation FROM network_state WHERE id=1').fetchone()[0]!=generation:return None
+                connection.execute("UPDATE network_state SET phase='clearing previous network import' WHERE staging_generation=?",(generation,))
+                return connection.execute('DELETE FROM network_sections WHERE id IN (SELECT id FROM network_sections WHERE generation=? LIMIT 1000)',(generation,)).rowcount
+            removed=write_transaction(db,'coverage.import_clear',clear,job_id=generation,stop=stop)
+            if removed is None:return False
             if not removed:break
             if stop.wait(.02):return False
         db.execute("UPDATE network_state SET phase='importing network',progress_done=0,progress_total=0 WHERE staging_generation=?",(generation,));db.commit()
@@ -156,17 +158,17 @@ def import_network(context,generation,source,stop):
         def flush():
             nonlocal count,last_flush
             if not pending:return True
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT staging_generation FROM network_state WHERE id=1').fetchone()[0]!=generation:
-                db.rollback();return False
-            # All geometry work has already completed outside this transaction.
-            for values,bounds in pending:
-                cur=db.execute('''INSERT INTO network_sections(generation,way_id,ordinal,name,road_class,cycling,running,geometry,length_m)
-                    VALUES(?,?,?,?,?,?,?,?,?)''',values)
-                db.execute('INSERT INTO network_bounds VALUES(?,?,?,?,?)',(cur.lastrowid,*bounds))
-            count+=len(pending)
-            db.execute('UPDATE network_state SET progress_done=?,progress_total=0 WHERE staging_generation=?',(count,generation))
-            db.commit();pending.clear();last_flush=time.monotonic()
+            total=count+len(pending)
+            def publish(connection):
+                if connection.execute('SELECT staging_generation FROM network_state WHERE id=1').fetchone()[0]!=generation:return False
+                for values,bounds in pending:
+                    cur=connection.execute('''INSERT INTO network_sections(generation,way_id,ordinal,name,road_class,cycling,running,geometry,length_m)
+                        VALUES(?,?,?,?,?,?,?,?,?)''',values)
+                    connection.execute('INSERT INTO network_bounds VALUES(?,?,?,?,?)',(cur.lastrowid,*bounds))
+                connection.execute('UPDATE network_state SET progress_done=?,progress_total=0 WHERE staging_generation=?',(total,generation))
+                return True
+            if not write_transaction(db,'coverage.import_batch',publish,job_id=generation,stop=stop):return False
+            count=total;pending.clear();last_flush=time.monotonic()
             return not stop.wait(.02)
 
         try:

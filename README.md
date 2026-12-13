@@ -36,6 +36,12 @@ uv run python app.py fetch
 
 The fetch command saves supported FIT or GPX files to `storage/activities/` and imports newly downloaded files. GPX distance and duration are derived from its track points and timestamps. Garmin API key and token details are documented in the [Personal API guide](https://developer.garmin.com/gc-developer-program/personal/personal-api/) and [FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq/).
 
+In the web app, **Tracks → Fetch from Garmin** starts the same download/import flow in a background worker. It displays the current phase, checked/skipped activities, new imports, failures, and workout-metadata warnings, including Garmin retry waits. The activity list, summary, and sport filters refresh when the job finishes, including after a partial failure. Segment, route, and street/path matching continue independently after import.
+
+The button uses `GARMIN_API_KEY` already configured on the server; credentials are never entered or returned in the browser. Without that setting, the button explains how to configure it. The web server must be recreated after changing its environment. A same-origin `POST /api/garmin/fetch` with `{}` explicitly queues a job; `GET /api/garmin/fetch` reads local progress without contacting Garmin. Merely opening the app never starts a download.
+
+Only one Garmin fetch can run per library. UI requests reject duplicate queued/running jobs, and an advisory lock adjacent to SQLite prevents overlap with `fetch` and `fetch-equipment` CLI commands using the same database on macOS/Linux. A UI job waits while a CLI fetch owns that lock. Progress survives browser refreshes; a process/container restart marks an unfinished running job interrupted, preserving committed imports and source files. Click the button again to resume by skipping known activities. A queued request that has not started remains queued. Existing source files can be imported after an earlier failed import without downloading or overwriting them.
+
 Newly fetched activities also download their structured workout instructions and step equipment through Garmin's activity-workouts endpoint. **Tracks → Track details → Workout equipment** shows equipment categories, such as swim fins or kickboards, with their workout and step names. These are workout instructions, not proof of actual use or assignments of specific bikes/shoes from Garmin Gear. Track details read the local database and never request Garmin data themselves.
 
 Backfill equipment for already imported activities, or refresh previously fetched results:
@@ -153,6 +159,20 @@ A background worker runs with the single app server. **Uploading a new route que
 Activity imports/replacements/deletions, matching settings changes, and **Retry matching** queue all routes. Editing route notes, names, sports, or collection order does not. Job revisions prevent outdated work from publishing after an activity or settings change. Previous results remain listed while an affected route updates; unaffected routes retain usable map geometry. Failures are isolated to their route, allowing other jobs to finish. Views refresh automatically and failed jobs offer Retry matching. On upgrade, completed legacy caches are retained; an unfinished legacy global calculation is queued once because it has no per-route completion records. Back up the database to preserve matching settings and queue state; cached matches can be recalculated.
 
 Synthetic algorithm and SQLite lifecycle scenarios are provided in `tests/test_route_matching.py`. The backend refactor also includes configuration, CLI/import/export, HTTP compatibility/security, mocked Garmin, and worker lifecycle tests. Additional acceptance scenarios for an explicitly authorized verification session are: concurrent imports/settings changes must prevent stale publication; restarting during processing must resume work; both views must show identical metrics; pagination, counterpart navigation, unsaved route edits, map toggles/zoom, and simultaneous segment/speed/temperature overlays must work together. Verify source files, segment definitions, destination identities, and route notes remain intact after recalculation.
+
+## Correct an activity type
+
+Track details have a persistent date/sport/distance/duration header and four tabs: **Overview**, **Segments**, **Route matches**, and **Equipment**. Overview contains exploration statistics and a collapsible activity-type editor; longer exploration explanations are under **Coverage details**. Each tab scrolls within the details area, and the layout stacks on small screens.
+
+Open a recorded track and use the **Edit activity** shortcut in the details header, or expand **Overview → Activity type**. Choose its **Activity type** (for example, change cycling to running) and select **Save activity**. The activity list, summary, and sport filters refresh with the corrected classification. **Reset to file type** restores the activity type from its imported source.
+
+Ski touring (`ski_touring`) is available in the activity-type editor. After assigning it to a track, it appears in the Summary, Heatmap, Segments, and Destinations sport selectors, alongside other recorded sports.
+
+Corrections are local to this library: the original FIT/GPX and the Garmin Connect activity remain unchanged. The SQLite database stores the correction separately, preserving it through FIT/GPX reimports and tracking the latest type read from the source file. Back up SQLite to preserve corrections. Concurrent or stale edits return a conflict instead of overwriting a newer correction.
+
+Changes queue matching for segments of the old/new sports, refresh destinations, remove stale street/path contributions, and queue fresh coverage matches when the corrected sport is cycling or running. Other sports leave no cycling/running contribution. Existing map graphs, GPS points, temperatures, and workout metadata are preserved. Planned-route matching remains cached because it compares geometry across sports; an activity-type correction does not change that geometry. No Garmin requests or regional map downloads are made by saving an edit.
+
+The local editing API is `GET /api/track/{id}/metadata` and same-origin `PUT /api/track/{id}/metadata`. A save sends `{"sport":"running","sport_revision":0}` using the current revision returned by GET; reset sends `{"reset":true,"sport_revision":1}`. The metadata response includes the effective/file sports, available choices, correction flag, and revision. The existing track-geometry response is unchanged.
 
 ## Street/path coverage heatmap
 
@@ -374,9 +394,154 @@ uv run python -m unittest discover -s tests -v
 
 The suite uses temporary databases and source files, ephemeral localhost HTTP servers, and mocked Garmin responses. The HTTP fixtures capture the pre-refactor response contracts with generated timestamps normalized. Worker lifecycle checks exercise actual background processing and SIGTERM shutdown in a subprocess. No live Garmin fetch is required. Local socket tests need permission to bind localhost in restricted environments.
 
+## Database contention and transaction logs
+
+SQLite in WAL mode supports concurrent readers but still has one writer per database file, including across CLI containers and the web server. The application logs write transactions with UTC time, connection ID, PID, thread, command, operation, and job ID when available. It never logs SQL text, parameters, GPS points, credentials, or database paths through transaction diagnostics.
+
+At the default `GARMIN_LOG_LEVEL=INFO`, lock retries, transaction errors, and writes taking at least one second produce warnings. A background watchdog also reports slow work **while it is running**, first after one second and subsequently about every 30 seconds. Transactions using explicit `BEGIN IMMEDIATE` report lock acquisition time (`wait_ms`) separately from lock holding time (`hold_ms`), plus commit/rollback outcomes and SQLite error codes/names. For implicit writes and scripts, `elapsed_ms` can include waiting and statement execution; `wait_ms`/`hold_ms` remain unknown, and `observed_hold_ms` covers only the period observed after a write statement returns. A `write_statement` or `script` warning alone does not prove the connection owns the write lock.
+
+Inspect the running app with:
+
+```bash
+podman compose logs -f app
+```
+
+Set `GARMIN_LOG_LEVEL=DEBUG` in `.env` to include routine transaction request/acquisition/commit/rollback events. Direct CLI commands read that setting at startup; an existing Compose app needs recreation to pick up the environment change. `INFO` is the normal setting to avoid excessive routine logs.
+
+Coverage aggregation uses the generation/section index, calculates medians and interval unions in a read snapshot, and publishes at most 50 sections per write transaction. Dirty-section revisions prevent publication from clearing newer changes. Final coverage scale calculations also run outside the writer lock. Activity imports prepare data first, and planned route uploads write and sync their original GPX before taking the lock. Child indexes avoid full coverage-table scans during cascade deletes.
+
+Matching workers retry entire short database transactions, rolling back before retrying SQLite busy/locked errors (including stale snapshots). Each attempt waits at most 250 ms for the lock, with five attempts and bounded backoff. Once that budget is exhausted, workers keep unfinished work retryable and try recovery from their guarded loop; failure-reporting writes cannot terminate the worker. Non-lock failures remain visible as failed jobs. Stop requests interrupt backoff, and revision checks run again inside publication transactions. SQLite connections are still owned by their request, command, or worker; no connection is shared between threads.
+
+Installing this update adds indexes and a revision column/triggers for the dirty queue without replacing activities, definitions, or published matches. Index creation needs a write lock during migration. After deployment, jobs left **processing** by the previous server resume automatically. Previously **failed** segments still need editing/saving to retry; planned routes have **Retry matching**. No regional downloads or map rebuilds are required for these changes.
+
 ## Data and secrets
 
 - `storage/activities/` contains source FIT and GPX files. `GARMIN_ACTIVITIES_PATH` can override this directory for direct `uv` usage; relative values are resolved from the project root.
 - The configured SQLite database contains the searchable activity index, track points, saved segment definitions, cached traversals, destination identities/names, and planned routes/notes/collection order. Back it up together with the adjacent `routes/` directory of original uploads. The default `activities.sqlite3`, root `routes/`, and Docker's `storage/` folder are ignored by Git. Ignore custom data locations too if they are inside the repository.
 - `GARMIN_API_KEY` should be kept private and is never written by the application.
 - `.env` is loaded automatically and is ignored by Git.
+
+## Sporting categories
+
+**Categories**, between Segments and Destinations, separates an activity's purpose (Training,
+Competition, Commute, Errands, Leisure), session labels (such as Endurance, Long run,
+Intervals, or Recovery), and intensity. An activity can have one purpose, several
+session labels, and one intensity label. Unknown means unassigned; the system does
+not force every activity into a category. Create custom labels, rename labels, or
+archive them under **Manage labels**. Archived labels retain historical assignments.
+A label's dimension and optional sport restriction stay fixed after creation.
+
+Choose **Analyze existing activities** to analyze the originals already on disk.
+There is no Garmin request and no map rebuild. Progress reports completed,
+processing, pending, and failed activities; **Retry failures** retries failed jobs.
+Newly imported activities queue automatically. **Recalculate suggestions** reuses
+cached training summaries for previously analyzed activities. Interrupted jobs
+resume when the local app server restarts. No historical file scan runs during
+schema migration.
+
+Suggestions remain separate from confirmed labels. Review them in Categories or
+expand **Sporting categories** in a track's Overview. Review rows place activity details, category review, and a map side by side.
+Preview maps use the same OpenStreetMap tiles as the main viewer and show the route
+with start/end markers. Maps load only near the viewport and are released when
+scrolled away. Click the map or **Open track** to open that activity. GPS gaps stay
+separate; indoor activities show a fallback, and a route outline remains available
+if the map library cannot load.
+
+Browser **Back** and **Forward** navigate between app views and selected tracks.
+Returning to Categories restores its tab, activity page, and scroll position.
+The URL identifies the current view or track, so refreshing a track link retains
+the selected activity. Accept individual suggestions,
+reject them, or assign labels manually. Mark each dimension reviewed, including
+an empty selection, so learning can distinguish an explicit decision from missing
+feedback. Saving category edits keeps remaining suggestions actionable; editing a
+group reopens its review. Use **This group is fully reviewed** when all of its labels have been decided,
+or choose **Confirm activity** to finish Purpose, Session, and Intensity together.
+The editor shows suggestions first, category controls second, and save/confirmation
+actions last. **Save categories** keeps review open and shows a saved message;
+**Confirm activity** uses the selected labels, dismisses remaining suggestions, and
+shows **Activity confirmed**. Review editors and map previews stay open across
+Save, Accept, and Reject actions. Accepting one of several session suggestions confirms that label without
+rejecting the remaining session suggestions; complete the session review when ready.
+**Clear labels and review** makes the activity unreviewed again. Rejected
+suggestions stay suppressed until their evidence changes. For bulk changes, select
+activities on the current page, choose acceptance or a manual label, and review the
+preview before applying. Conflicting purpose/intensity suggestions and incompatible
+sports are skipped; concurrent edits are reported per activity.
+
+The initial patterns suggest long runs/rides, endurance, explicit recorded interval
+sessions, and possible commutes. Long runs use the preceding 180 days of running (at least ten examples), the
+75th duration percentile, and a minimum of 60 minutes. Cycling labels such as
+Long ride, Short ride, Medium ride, and Endurance are learned from your completed
+session reviews. There is no fixed kilometre boundary for these labels, and a ride
+is not called Long ride solely because it took more than two hours. If comparable
+reviewed examples are insufficient, no learned session label is suggested. Ordinary automatic distance laps do not establish
+intervals. Recurring journeys suggest a possible commute after at least five distinct
+prior dates, mostly weekdays, departing within 90 minutes of the activity's local
+departure time. Intent, including competition and recovery, still needs confirmation.
+
+After 20 independent reviewed recordings exist for a sport and dimension, a local
+scikit-learn nearest-neighbour model can suggest purpose and session labels. It
+first rejects examples whose distance or active duration differs by more than a
+factor of two, then takes up to five examples within a fixed similarity distance
+of 1.0. Length and duration use logarithmic scales, destination indicators have
+bounded weights, and missing sensor channels use training-set medians rather than
+measured zeros. A channel absent from all examples is excluded. These conservative
+heuristic thresholds are not calibrated probabilities.
+
+At least three comparable positive examples and 85% distance-weighted support are
+required. Vote weight is `1 / (distance + 0.1)^2`; close examples therefore cannot
+be outvoted merely because unrelated examples are more numerous. Learned Commute
+suggestions additionally require matching start/end destinations (either direction).
+The recurring-journey rule also checks comparable distance and duration. When
+there is insufficient relevant evidence, the classifier abstains and the review
+editor explains why. Linked examples show whether they support the label, their
+similarity distance, and vote weight. Your confirmed labels stay authoritative.
+
+Garmin exports named `<id>_ACTIVITY.fit` now retain the numeric activity identity
+instead of importing every such file as `ACTIVITY`. Existing rows and source files
+are preserved. For classification, imports with the same known Garmin identity,
+start time, distance, and duration count as one recording. A consistent confirmed
+review of the same recording can supply suggestions directly; conflicting reviews
+require a manual decision and never get silently merged. Duplicate recordings do
+not become independent votes or count towards the 20-example threshold.
+
+The server queues one derived-suggestion refresh when the classifier version changes.
+Older classifier suggestions are hidden while that refresh runs, so outdated
+recommendations do not remain actionable.
+Existing sensor summaries are reused; source files, confirmed categories, review
+flags, and rejections are preserved. No Garmin fetch, full reimport, regional map
+build, or personal-data deletion is needed. No data is sent to an ML service.
+
+Configure **Personal zones** separately by sport and effective date. Enter the four
+increasing heart-rate (BPM) and/or power (watts) boundaries where Zones 2–5 begin,
+and select the preferred source. Zone 1 is below the first boundary. The alternative
+source is used only when it also has configured boundaries and enough measurements.
+No age-derived defaults or speed-based physiological zones are assumed. A dominant
+zone needs at least 70% of measured time, with valid measurements covering at least
+70% of the activity's active duration; otherwise intensity is Mixed or unavailable.
+Timed gaps over 30 seconds and recorded timer pauses are excluded from measurements.
+Use effective dates to retain historical boundaries. Journey patterns default to
+Europe/Berlin time; change the IANA timezone in these settings if needed.
+
+Analysis supports FIT heart rate, power, speed, cadence, altitude, laps, timer events,
+and recorded workout-step intensity, including non-GPS indoor records. GPX supports
+available timestamps and heart-rate/cadence/power extensions. Missing sensors stay
+unknown. Compact summaries, zone histograms, and lap summaries are stored in SQLite;
+original files remain untouched. Cached summaries permit zone recalculation without
+rereading unchanged originals. Confirmed labels and review history survive reimport
+and activity sport corrections. Retained labels from another sport remain editable;
+new incompatible assignments are rejected.
+
+Tracks displays confirmed badges and pending-review indicators. Category filters
+apply to Tracks and Summary totals/period comparisons. Session labels overlap, so
+summing individual session-category totals can count the same activity more than once.
+Back up SQLite to preserve custom labels, assignments, rejections, and personal zones.
+
+The local HTTP interfaces are `/api/categories` (definitions),
+`/api/categories/review` (paged review/all activities), `/api/categories/bulk`,
+`/api/category-settings` (historical zones/timezone), `/api/category-analysis`
+(status and explicit analysis/retry actions), and `/api/track/{id}/categories`
+(review and assignments). Mutations require same-origin requests and current revisions
+where editing existing data. Workers calculate outside write transactions and publish
+only when their activity and global analysis revisions still match. Category work is
+independent of segment, route, and street/path matching.

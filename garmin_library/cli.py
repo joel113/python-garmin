@@ -1,12 +1,13 @@
 """Command-line parsing and application initialization."""
 import argparse
 import logging
+import os
 
 from garmin_library.activities import import_all
 from garmin_library.config import PROJECT_ROOT, Settings, load_dotenv
 from garmin_library.context import AppContext
 from garmin_library.exports import export_csv, export_map
-from garmin_library.garmin import fetch_new, fetch_equipment
+from garmin_library.garmin import fetch_new, fetch_equipment, GarminFetchError
 from garmin_library.server import serve
 
 
@@ -26,11 +27,15 @@ def main(argv=None):
     web.add_argument("--port", type=int, default=8000)
     web.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 inside Docker)")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO)
+    level=logging.getLevelNamesMapping().get(os.environ.get('GARMIN_LOG_LEVEL','INFO').upper(),logging.INFO)
+    logging.basicConfig(level=level)
     if args.command == "import":
         import_all(context)
     elif args.command == "fetch":
-        fetch_new(context)
+        try:
+            fetch_new(context)
+        except GarminFetchError as error:
+            parser.exit(1,str(error)+'\n')
     elif args.command == 'fetch-equipment':
         fetch_equipment(context, args.activity_id, args.refresh)
     elif args.command == "export-csv":

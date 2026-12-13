@@ -8,6 +8,7 @@ import math
 
 from garmin_library.errors import AppError
 from garmin_library.geometry import iso_time, distance_between, gps_discontinuity, point_time
+from garmin_library.transactions import TransactionCancelled, is_busy, write_transaction
 
 LOG = logging.getLogger(__name__)
 
@@ -31,12 +32,14 @@ def circle_entry(a, b, checkpoint, radius):
     return fraction if 0 <= fraction <= 1 else None
 
 
-def match_segment(rows, checkpoints, radius):
+def match_segment(rows, checkpoints, radius, stop=None):
     """Yield visits/forward attempts using every point and interpolated crossings."""
     armed = [True] * len(checkpoints)
     previous = None
     attempt = None
     for row in rows:
+        if stop is not None and stop.is_set():
+            raise TransactionCancelled()
         current = (row["lat"], row["lon"], point_time(row["timestamp"]), row["seq"])
         if previous is None or gps_discontinuity(previous, current):
             previous = current
@@ -80,76 +83,96 @@ def match_segment(rows, checkpoints, radius):
 
 
 
-def segment_worker(context, stop):
-    """Publish cached matches only if the processed revision is still current."""
-    try:
-        with closing(context.connect()) as db:
-            db.execute("UPDATE segments SET status='pending' WHERE status='processing'")
-            db.execute("""INSERT OR IGNORE INTO activity_bounds
-                SELECT activity_id,MIN(lat),MAX(lat),MIN(lon),MAX(lon)
-                FROM track_points WHERE activity_id NOT IN (SELECT activity_id FROM activity_bounds)
-                GROUP BY activity_id""")
-            db.commit()
-    except Exception:
-        LOG.exception("Could not initialize segment matching")
-        return
+def _backfill_segment_bounds(db, stop):
     while not stop.is_set():
-        sid, revision = None, None
+        missing=db.execute("SELECT id FROM activities WHERE NOT EXISTS(SELECT 1 FROM activity_bounds b WHERE b.activity_id=activities.id) AND EXISTS(SELECT 1 FROM track_points p WHERE p.activity_id=activities.id) LIMIT 100").fetchall()
+        if not missing:return
+        bounds=[]
+        for item in missing:
+            if stop.is_set():raise TransactionCancelled()
+            row=db.execute('SELECT MIN(lat),MAX(lat),MIN(lon),MAX(lon) FROM track_points WHERE activity_id=?',(item[0],)).fetchone()
+            if row[0] is not None:bounds.append((item[0],*row))
+        def publish(connection):
+            connection.executemany("INSERT OR IGNORE INTO activity_bounds SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM activities WHERE id=?)",
+                                   [(*row,row[0]) for row in bounds])
+        write_transaction(db,'segments.bounds',publish,stop=stop)
+        if stop.wait(.01):raise TransactionCancelled()
+
+
+def segment_worker(context, stop):
+    """Keep transient failures retryable, including failures of error reporting."""
+    initialized=False
+    recovery=None
+    while not stop.is_set():
+        sid=revision=None
         try:
             with closing(context.connect()) as db:
-                job = db.execute("SELECT * FROM segments WHERE status='pending' ORDER BY updated_at,id LIMIT 1").fetchone()
+                if not initialized:
+                    write_transaction(db,'segments.resume',lambda connection: connection.execute(
+                        "UPDATE segments SET status='pending',error=NULL WHERE status='processing'"),stop=stop)
+                    _backfill_segment_bounds(db,stop)
+                    initialized=True
+                if recovery is not None:
+                    saved_sid,saved_revision,outcome,error=recovery
+                    write_transaction(db,'segments.recover',lambda connection: connection.execute(
+                        "UPDATE segments SET status=?,error=? WHERE id=? AND revision=? AND status='processing'",
+                        (outcome,error,saved_sid,saved_revision)),job_id=saved_sid,stop=stop)
+                    recovery=None
+                    continue
+                if not db.execute("SELECT 1 FROM segments WHERE status='pending' LIMIT 1").fetchone():
+                    stop.wait(1)
+                    continue
+                def claim(connection):
+                    job=connection.execute("SELECT * FROM segments WHERE status='pending' ORDER BY updated_at,id LIMIT 1").fetchone()
+                    if job is not None:
+                        connection.execute("UPDATE segments SET status='processing',error=NULL WHERE id=? AND revision=?",(job['id'],job['revision']))
+                    return job
+                job=write_transaction(db,'segments.claim',claim,stop=stop)
                 if job is None:
                     stop.wait(1)
                     continue
-                sid, revision = job["id"], job["revision"]
-                db.execute("UPDATE segments SET status='processing',error=NULL WHERE id=? AND revision=?", (sid, revision))
-                db.commit()
-                checkpoints = [(r["lat"], r["lon"]) for r in db.execute(
-                    "SELECT lat,lon FROM segment_checkpoints WHERE segment_id=? ORDER BY seq", (sid,))]
-                if not checkpoints:
-                    continue
-                radius = job["radius_m"]
-                lat_pad = radius / 111_195
-                lon_pad = radius / (111_195 * max(0.001, min(math.cos(math.radians(p[0])) for p in checkpoints)))
-                candidates = db.execute("""SELECT a.id FROM activities a JOIN activity_bounds b ON b.activity_id=a.id
-                    WHERE a.sport=? AND b.max_lat>=? AND b.min_lat<=? AND b.max_lon>=? AND b.min_lon<=?""",
-                    (job["sport"], max(p[0] for p in checkpoints) - lat_pad,
-                     min(p[0] for p in checkpoints) + lat_pad,
-                     max(p[1] for p in checkpoints) - lon_pad, min(p[1] for p in checkpoints) + lon_pad)).fetchall()
-                db.execute("UPDATE segments SET progress_total=?,progress_done=0 WHERE id=? AND revision=?",
-                           (len(candidates), sid, revision))
-                db.commit()
-                matches = []
-                for done, activity in enumerate(candidates, 1):
-                    current = db.execute("SELECT revision FROM segments WHERE id=?", (sid,)).fetchone()
-                    if stop.is_set() or current is None or current[0] != revision:
-                        break
-                    records = db.execute("SELECT seq,lat,lon,timestamp FROM track_points WHERE activity_id=? ORDER BY seq",
-                                         (activity["id"],)).fetchall()
-                    for ordinal, match in enumerate(match_segment(records, checkpoints, radius), 1):
-                        start, end, start_time, end_time, duration = match
-                        matches.append((sid, activity["id"], ordinal, start, end,
-                                        iso_time(start_time), iso_time(end_time), duration))
-                    db.execute("UPDATE segments SET progress_done=? WHERE id=? AND revision=?", (done, sid, revision))
-                    db.commit()
-                if stop.is_set():
-                    continue
-                db.execute("BEGIN IMMEDIATE")
-                current = db.execute("SELECT revision FROM segments WHERE id=?", (sid,)).fetchone()
-                if current is not None and current[0] == revision:
-                    db.execute("DELETE FROM segment_traversals WHERE segment_id=?", (sid,))
-                    db.executemany("""INSERT INTO segment_traversals
-                        (segment_id,activity_id,ordinal,start_pos,end_pos,start_time,end_time,duration_s)
-                        VALUES(?,?,?,?,?,?,?,?)""", matches)
-                    db.execute("UPDATE segments SET status='completed',error=NULL WHERE id=?", (sid,))
-                db.commit()
-        except Exception:
-            LOG.exception("Segment matching failed for segment %s", sid)
-            if sid is not None:
-                with closing(context.connect()) as db:
-                    db.execute("UPDATE segments SET status='failed',error='Matching failed. Edit and save the segment to retry.' WHERE id=? AND revision=?",
-                               (sid, revision))
-                    db.commit()
+                sid,revision=job['id'],job['revision']
+                checkpoints=[tuple(row) for row in db.execute('SELECT lat,lon FROM segment_checkpoints WHERE segment_id=? ORDER BY seq',(sid,))]
+                if not checkpoints:raise ValueError('Segment has no checkpoints')
+                radius=job['radius_m']
+                lat_pad=radius/111_195
+                lon_pad=radius/(111_195*max(.001,min(math.cos(math.radians(point[0])) for point in checkpoints)))
+                candidates=db.execute("SELECT a.id FROM activities a JOIN activity_bounds b ON b.activity_id=a.id WHERE a.sport=? AND b.max_lat>=? AND b.min_lat<=? AND b.max_lon>=? AND b.min_lon<=?",
+                    (job['sport'],max(p[0] for p in checkpoints)-lat_pad,min(p[0] for p in checkpoints)+lat_pad,
+                     max(p[1] for p in checkpoints)-lon_pad,min(p[1] for p in checkpoints)+lon_pad)).fetchall()
+                def check_current(connection):
+                    row=connection.execute('SELECT revision,status FROM segments WHERE id=?',(sid,)).fetchone()
+                    if row is None or tuple(row)!=(revision,'processing'):raise TransactionCancelled()
+                def progress(connection,done):
+                    check_current(connection)
+                    connection.execute('UPDATE segments SET progress_total=?,progress_done=? WHERE id=?',(len(candidates),done,sid))
+                write_transaction(db,'segments.progress',lambda connection: progress(connection,0),job_id=sid,stop=stop)
+                matches=[]
+                for done,activity in enumerate(candidates,1):
+                    if stop.is_set():raise TransactionCancelled()
+                    check_current(db)
+                    records=db.execute('SELECT seq,lat,lon,timestamp FROM track_points WHERE activity_id=? ORDER BY seq',(activity['id'],)).fetchall()
+                    for ordinal,match in enumerate(match_segment(records,checkpoints,radius,stop=stop),1):
+                        start,end,start_time,end_time,duration=match
+                        matches.append((sid,activity['id'],ordinal,start,end,iso_time(start_time),iso_time(end_time),duration))
+                    write_transaction(db,'segments.progress',lambda connection: progress(connection,done),job_id=sid,stop=stop)
+                def publish(connection):
+                    check_current(connection)
+                    connection.execute('DELETE FROM segment_traversals WHERE segment_id=?',(sid,))
+                    connection.executemany('INSERT INTO segment_traversals(segment_id,activity_id,ordinal,start_pos,end_pos,start_time,end_time,duration_s) VALUES(?,?,?,?,?,?,?,?)',matches)
+                    connection.execute("UPDATE segments SET status='completed',error=NULL WHERE id=?",(sid,))
+                write_transaction(db,'segments.publish',publish,job_id=sid,stop=stop)
+        except TransactionCancelled:
+            if sid is not None:recovery=(sid,revision,'pending',None)
+        except Exception as error:
+            if is_busy(error):
+                LOG.warning('Segment worker waiting for database; segment=%s',sid)
+                if sid is not None:recovery=(sid,revision,'pending',None)
+            else:
+                LOG.exception('Segment processing failed; segment=%s',sid)
+                if sid is not None:recovery=(sid,revision,'failed','Matching failed. Edit and save the segment to retry.')
+            # Recovery is attempted by the main loop, never by an unguarded
+            # second write from inside the exception handler.
             stop.wait(1)
 
 

@@ -50,6 +50,39 @@ class NetworkCoverageTests(TemporaryLibrary,unittest.TestCase):
         self.assertEqual(merge_ranges([[.2,.4],[.3,.6],[.8,1]]),[[.2,.6],[.8,1]])
         self.assertEqual(complement_ranges([[.2,.6],[.8,1]]),[[0,.2],[.6,.8]])
 
+    def test_aggregation_discards_results_when_contributions_change_during_compute(self):
+        with closing(self.context.connect()) as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            self.activity(db,'changing');self.contribution(db,'changing',10,5,[[0,.2]]);db.commit()
+            changed=[]
+            def update_during_compute(ranges):
+                if not changed:
+                    changed.append(1)
+                    with closing(self.context.connect()) as writer:
+                        writer.execute('UPDATE network_contributions SET ranges=? WHERE activity_id=?',(json.dumps([[0,.8]]),'changing'))
+                        writer.commit()
+                return merge_ranges(ranges)
+            with patch('garmin_library.network_coverage.merge_ranges',side_effect=update_during_compute):
+                self.assertTrue(aggregate_dirty(db))
+            self.assertIsNotNone(db.execute('SELECT 1 FROM network_dirty').fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM network_stats').fetchone())
+            aggregate_dirty(db)
+            self.assertIsNone(db.execute('SELECT 1 FROM network_dirty').fetchone())
+            self.assertEqual(json.loads(db.execute("SELECT ranges FROM network_stats WHERE sport='cycling'").fetchone()[0]),[[0,.8]])
+
+    def test_legacy_dirty_queue_migrates_without_dropping_pending_work(self):
+        with closing(self.context.connect()) as db:
+            for event in ('insert','update','delete'):db.execute('DROP TRIGGER network_contribution_'+event)
+            db.execute('DROP TABLE network_dirty')
+            db.execute('CREATE TABLE network_dirty(section_id INTEGER PRIMARY KEY REFERENCES network_sections(id) ON DELETE CASCADE)')
+            db.execute('INSERT INTO network_dirty VALUES(?)',(self.sid,))
+            db.execute("DELETE FROM app_migrations WHERE name='network_dirty_revision_v1'")
+            db.commit()
+        with closing(self.context.connect()) as db:
+            self.assertEqual(tuple(db.execute('SELECT section_id,revision FROM network_dirty').fetchone()),(self.sid,1))
+            self.activity(db,'migrated');self.contribution(db,'migrated',5,2,[[0,1]]);db.commit()
+            self.assertEqual(db.execute('SELECT revision FROM network_dirty').fetchone()[0],2)
+
     def test_access_and_parallel_ways_do_not_merge(self):
         self.assertEqual(access_flags({'highway':'residential'}),(1,1))
         self.assertEqual(access_flags({'highway':'motorway'}),(0,0))

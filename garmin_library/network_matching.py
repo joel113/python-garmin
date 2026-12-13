@@ -8,6 +8,7 @@ from contextlib import closing
 from garmin_library.geometry import distance_between, gps_discontinuity, point_time
 from garmin_library.network_geometry import decode_polyline, merge_ranges, projected_line, projected_point
 from garmin_library.network_maps import request_json
+from garmin_library.transactions import TransactionCancelled, is_busy, write_transaction
 
 
 class CoverageCancelled(Exception):
@@ -163,13 +164,14 @@ def match_activity(context,db,generation,activity_id,sport,stop,check_current=la
 
 def process_activity_job(context,stop):
     with closing(context.connect()) as progress,closing(context.connect()) as db:
-        progress.execute('BEGIN IMMEDIATE')
-        job=progress.execute('''SELECT j.*,a.sport FROM network_jobs j JOIN activities a ON a.id=j.activity_id
-            JOIN network_generations g ON g.id=j.generation WHERE j.status='pending'
-            AND g.status IN ('matching','published') ORDER BY (g.status='published') DESC,j.generation,j.activity_id LIMIT 1''').fetchone()
-        if job is None:progress.rollback();return False
+        def claim(connection):
+            job=connection.execute("SELECT j.*,a.sport FROM network_jobs j JOIN activities a ON a.id=j.activity_id JOIN network_generations g ON g.id=j.generation WHERE j.status='pending' AND g.status IN ('matching','published') ORDER BY (g.status='published') DESC,j.generation,j.activity_id LIMIT 1").fetchone()
+            if job is not None:
+                connection.execute("UPDATE network_jobs SET status='processing',error=NULL WHERE generation=? AND activity_id=?",(job['generation'],job['activity_id']))
+            return job
+        job=write_transaction(progress,'coverage.claim',claim,stop=stop)
+        if job is None:return False
         generation,aid,revision=job['generation'],job['activity_id'],job['revision']
-        progress.execute("UPDATE network_jobs SET status='processing',error=NULL WHERE generation=? AND activity_id=?",(generation,aid));progress.commit()
         def current():
             row=progress.execute('SELECT revision,status FROM network_jobs WHERE generation=? AND activity_id=?',(generation,aid)).fetchone()
             return row is not None and tuple(row)==(revision,'processing')
@@ -178,16 +180,21 @@ def process_activity_job(context,stop):
             from garmin_library.network_footprint import activity_outside_corridor
             outside=activity_outside_corridor(db,generation,aid)
             result,matched,unmatched=match_activity(context,db,generation,aid,job['sport'],stop,current)
-            db.rollback();progress.execute('BEGIN IMMEDIATE')
-            if stop.is_set() or not current():raise CoverageCancelled()
-            progress.execute('DELETE FROM network_contributions WHERE generation=? AND activity_id=?',(generation,aid))
-            progress.executemany('INSERT INTO network_contributions VALUES(?,?,?,?,?,?)',
-                [(generation,aid,sid,json.dumps(item['ranges']),item['timed_m'],item['elapsed_s']) for sid,item in result.items()])
-            progress.execute("UPDATE network_jobs SET status='completed',matched_points=?,unmatched_points=?,outside_coverage=? WHERE generation=? AND activity_id=?",(matched,unmatched,int(outside),generation,aid));progress.commit()
-        except CoverageCancelled:
-            db.rollback();progress.rollback()
-            progress.execute("UPDATE network_jobs SET status='pending' WHERE generation=? AND activity_id=? AND revision=? AND status='processing'",(generation,aid,revision));progress.commit()
+            db.rollback()
+            values=[(generation,aid,sid,json.dumps(item['ranges']),item['timed_m'],item['elapsed_s']) for sid,item in result.items()]
+            def publish(connection):
+                if stop.is_set() or not current():raise CoverageCancelled()
+                connection.execute('DELETE FROM network_contributions WHERE generation=? AND activity_id=?',(generation,aid))
+                connection.executemany('INSERT INTO network_contributions VALUES(?,?,?,?,?,?)',values)
+                connection.execute("UPDATE network_jobs SET status='completed',matched_points=?,unmatched_points=?,outside_coverage=? WHERE generation=? AND activity_id=?",(matched,unmatched,int(outside),generation,aid))
+            write_transaction(progress,'coverage.activity_publish',publish,job_id=aid,stop=stop)
         except Exception as error:
             db.rollback();progress.rollback()
-            progress.execute("UPDATE network_jobs SET status='failed',error=? WHERE generation=? AND activity_id=? AND revision=? AND status='processing'",(str(error)[:500],generation,aid,revision));progress.commit()
+            retry=isinstance(error,(CoverageCancelled,TransactionCancelled)) or is_busy(error)
+            def recover(connection):
+                connection.execute("UPDATE network_jobs SET status=?,error=? WHERE generation=? AND activity_id=? AND revision=? AND status='processing'",
+                    ('pending' if retry else 'failed',None if retry else 'Activity matching failed.',generation,aid,revision))
+            # If this bounded recovery also fails, the guarded worker loop will
+            # requeue processing jobs before taking another job.
+            write_transaction(progress,'coverage.activity_recover',recover,job_id=aid)
         return True

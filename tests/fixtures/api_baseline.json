@@ -8,7 +8,9 @@
         "id": "sample",
         "medals": [],
         "sport": "cycling",
-        "start_time": "2026-01-01T10:00:00"
+        "start_time": "2026-01-01T10:00:00",
+        "categories": [],
+        "category_suggestions_pending": false
       }
     ],
     "cache": "no-store",

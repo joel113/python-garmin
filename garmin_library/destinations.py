@@ -10,6 +10,7 @@ import time
 
 from garmin_library.geometry import distance_between, gps_discontinuity, point_time
 from garmin_library.geometry import iso_time
+from garmin_library.transactions import TransactionCancelled, is_busy, write_transaction
 
 LOG = logging.getLogger(__name__)
 
@@ -124,85 +125,84 @@ def assign_destination_ids(clusters, previous, memberships, reserved, epsilon_m)
 
 
 def backfill_destination_endpoints(db, revision, stop):
-    missing = db.execute("""SELECT id,start_time FROM activities
-        WHERE id NOT IN (SELECT activity_id FROM destination_endpoint_sources) ORDER BY id""").fetchall()
-    db.execute("UPDATE destination_state SET phase='endpoints',progress_done=0,progress_total=? WHERE id=1 AND revision=?", (len(missing), revision))
-    db.commit()
-    for done, activity in enumerate(missing, 1):
-        if stop.is_set():
-            return False
-        points = db.execute("SELECT lat,lon,timestamp FROM track_points WHERE activity_id=? ORDER BY seq", (activity["id"],)).fetchall()
-        endpoints = extract_trip_endpoints(points, activity["start_time"])
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT revision FROM destination_state WHERE id=1").fetchone()[0] != revision:
-            db.rollback()
-            return False
-        db.execute("DELETE FROM activity_endpoints WHERE activity_id=?", (activity["id"],))
-        db.executemany("INSERT INTO activity_endpoints VALUES(?,?,?,?,?)", [(activity["id"], *p) for p in endpoints])
-        db.execute("INSERT OR IGNORE INTO destination_endpoint_sources VALUES(?)", (activity["id"],))
-        db.execute("UPDATE destination_state SET progress_done=? WHERE id=1 AND revision=?", (done, revision))
-        db.commit()
+    missing=db.execute("SELECT id,start_time FROM activities WHERE id NOT IN (SELECT activity_id FROM destination_endpoint_sources) ORDER BY id").fetchall()
+    write_transaction(db,'destinations.progress',lambda connection: connection.execute(
+        "UPDATE destination_state SET phase='endpoints',progress_done=0,progress_total=? WHERE id=1 AND revision=?",(len(missing),revision)),job_id=revision,stop=stop)
+    for done,activity in enumerate(missing,1):
+        if stop.is_set():return False
+        points=db.execute('SELECT lat,lon,timestamp FROM track_points WHERE activity_id=? ORDER BY seq',(activity['id'],)).fetchall()
+        endpoints=extract_trip_endpoints(points,activity['start_time'])
+        values=[(activity['id'],*point) for point in endpoints]
+        def publish(connection):
+            if connection.execute('SELECT revision FROM destination_state WHERE id=1').fetchone()[0]!=revision:return False
+            connection.execute('DELETE FROM activity_endpoints WHERE activity_id=?',(activity['id'],))
+            connection.executemany('INSERT INTO activity_endpoints VALUES(?,?,?,?,?)',values)
+            connection.execute('INSERT OR IGNORE INTO destination_endpoint_sources VALUES(?)',(activity['id'],))
+            connection.execute('UPDATE destination_state SET progress_done=? WHERE id=1 AND revision=?',(done,revision))
+            return True
+        if not write_transaction(db,'destinations.endpoints',publish,job_id=revision,stop=stop):return False
     return True
 
 
 def destination_worker(context, stop):
-    try:
-        with closing(context.connect()) as db:
-            db.execute("UPDATE destination_state SET status='pending' WHERE status='processing'")
-            db.commit()
-    except Exception:
-        LOG.exception("Could not initialize destination processing")
-        return
+    initialized=False
+    recovery=None
     while not stop.is_set():
-        revision = None
+        revision=None
         try:
             with closing(context.connect()) as db:
-                state = db.execute("SELECT * FROM destination_state WHERE id=1").fetchone()
-                if state["status"] != "pending" or time.time() - state["changed_at"] < 2:
+                if not initialized:
+                    write_transaction(db,'destinations.resume',lambda connection: connection.execute(
+                        "UPDATE destination_state SET status='pending',error=NULL WHERE status='processing'"),stop=stop)
+                    initialized=True
+                if recovery is not None:
+                    saved_revision,status,error=recovery
+                    write_transaction(db,'destinations.recover',lambda connection: connection.execute(
+                        "UPDATE destination_state SET status=?,error=? WHERE id=1 AND revision=? AND status='processing'",
+                        (status,error,saved_revision)),job_id=saved_revision,stop=stop)
+                    recovery=None
+                    continue
+                state=db.execute('SELECT * FROM destination_state WHERE id=1').fetchone()
+                if state['status']!='pending' or time.time()-state['changed_at']<2:
                     stop.wait(1)
                     continue
-                revision = state["revision"]
-                db.execute("UPDATE destination_state SET status='processing',error=NULL WHERE id=1 AND revision=?", (revision,))
-                db.commit()
-                if not backfill_destination_endpoints(db, revision, stop):
-                    continue
-                db.execute("UPDATE destination_state SET phase='clustering' WHERE id=1 AND revision=?", (revision,))
-                db.commit()
-                db.execute("BEGIN")
-                endpoints = [dict(r) for r in db.execute("SELECT * FROM activity_endpoints ORDER BY activity_id,role")]
-                previous = [dict(r) for r in db.execute("SELECT * FROM destinations WHERE active=1 ORDER BY id")]
-                reserved = {r[0] for r in db.execute("SELECT id FROM destinations")}
-                memberships = {}
-                for row in db.execute("SELECT * FROM destination_memberships"):
-                    memberships.setdefault(row["destination_id"], set()).add((row["activity_id"], row["role"]))
-                db.commit()
-                clusters = cluster_destination_endpoints(endpoints, state["epsilon_m"], state["min_trips"])
-                assign_destination_ids(clusters, previous, memberships, reserved, state["epsilon_m"])
-                if stop.is_set():
-                    continue
-                db.execute("BEGIN IMMEDIATE")
-                if db.execute("SELECT revision FROM destination_state WHERE id=1").fetchone()[0] != revision:
+                revision=state['revision']
+                write_transaction(db,'destinations.claim',lambda connection: connection.execute(
+                    "UPDATE destination_state SET status='processing',error=NULL WHERE id=1 AND revision=?",(revision,)),job_id=revision,stop=stop)
+                if not backfill_destination_endpoints(db,revision,stop):continue
+                write_transaction(db,'destinations.phase',lambda connection: connection.execute(
+                    "UPDATE destination_state SET phase='clustering' WHERE id=1 AND revision=?",(revision,)),job_id=revision,stop=stop)
+                db.execute('BEGIN')
+                try:
+                    endpoints=[dict(row) for row in db.execute('SELECT * FROM activity_endpoints ORDER BY activity_id,role')]
+                    previous=[dict(row) for row in db.execute('SELECT * FROM destinations WHERE active=1 ORDER BY id')]
+                    reserved={row[0] for row in db.execute('SELECT id FROM destinations')}
+                    memberships={}
+                    for row in db.execute('SELECT * FROM destination_memberships'):
+                        memberships.setdefault(row['destination_id'],set()).add((row['activity_id'],row['role']))
+                finally:
                     db.rollback()
-                    continue
-                db.execute("DELETE FROM destination_memberships")
-                db.execute("UPDATE destinations SET active=0")
-                for cluster in clusters:
-                    lat, lon = cluster["centroid"]
-                    db.execute("""INSERT INTO destinations(id,seed_lat,seed_lon,centroid_lat,centroid_lon)
-                        VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                        centroid_lat=excluded.centroid_lat,centroid_lon=excluded.centroid_lon,
-                        active=1,updated_at=CURRENT_TIMESTAMP""", (cluster["id"], lat, lon, lat, lon))
-                    db.executemany("INSERT INTO destination_memberships VALUES(?,?,?)",
-                                   [(aid, role, cluster["id"]) for aid, role in sorted(cluster["members"])])
-                db.execute("""UPDATE destination_state SET status='completed',phase='completed',error=NULL,
-                    published_revision=?,progress_done=progress_total WHERE id=1""", (revision,))
-                db.commit()
-        except Exception:
-            LOG.exception("Destination clustering failed")
-            if revision is not None:
-                with closing(context.connect()) as db:
-                    db.execute("UPDATE destination_state SET status='failed',error='Destination processing failed. Retry clustering.' WHERE id=1 AND revision=?", (revision,))
-                    db.commit()
+                clusters=cluster_destination_endpoints(endpoints,state['epsilon_m'],state['min_trips'])
+                assign_destination_ids(clusters,previous,memberships,reserved,state['epsilon_m'])
+                prepared=[(cluster['id'],*cluster['centroid'],[(aid,role,cluster['id']) for aid,role in sorted(cluster['members'])]) for cluster in clusters]
+                def publish(connection):
+                    if connection.execute('SELECT revision FROM destination_state WHERE id=1').fetchone()[0]!=revision:return
+                    connection.execute('DELETE FROM destination_memberships')
+                    connection.execute('UPDATE destinations SET active=0')
+                    for identifier,lat,lon,members in prepared:
+                        connection.execute("INSERT INTO destinations(id,seed_lat,seed_lon,centroid_lat,centroid_lon) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET centroid_lat=excluded.centroid_lat,centroid_lon=excluded.centroid_lon,active=1,updated_at=CURRENT_TIMESTAMP",(identifier,lat,lon,lat,lon))
+                        connection.executemany('INSERT INTO destination_memberships VALUES(?,?,?)',members)
+                    connection.execute("UPDATE destination_state SET status='completed',phase='completed',error=NULL,published_revision=?,progress_done=progress_total WHERE id=1",(revision,))
+                write_transaction(db,'destinations.publish',publish,job_id=revision,stop=stop)
+        except TransactionCancelled:
+            if revision is not None:recovery=(revision,'pending',None)
+        except Exception as error:
+            if is_busy(error):
+                LOG.warning('Destination worker waiting for database; revision=%s',revision)
+                if revision is not None:recovery=(revision,'pending',None)
+            else:
+                LOG.exception('Destination clustering failed')
+                if revision is not None:recovery=(revision,'failed','Destination processing failed. Retry clustering.')
             stop.wait(1)
 
 

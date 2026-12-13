@@ -10,6 +10,7 @@ from contextlib import closing
 from garmin_library.errors import AppError
 from garmin_library.network_geometry import complement_ranges, merge_ranges
 from garmin_library.network_maps import catalog
+from garmin_library.transactions import write_transaction
 
 _TILE_CACHE=OrderedDict()
 _CACHE_LOCK=threading.Lock()
@@ -85,79 +86,120 @@ def cancel_staging(context,revision):
         except Exception:pass
 
 
-def aggregate_dirty(db,limit=500):
-    ids=[row[0] for row in db.execute('SELECT section_id FROM network_dirty LIMIT ?',(limit,))]
-    if not ids:return False
-    db.execute('BEGIN IMMEDIATE')
-    references={}
-    for sid in ids:
-        generation=db.execute('SELECT generation FROM network_sections WHERE id=?',(sid,)).fetchone()[0]
-        rows=[dict(row) for row in db.execute('''SELECT c.*,a.sport FROM network_contributions c
-            JOIN activities a ON a.id=c.activity_id WHERE section_id=?''',(sid,))]
-        for sport in ('cycling','running','all'):
-            selected=[row for row in rows if sport=='all' or row['sport']==sport]
-            if not selected:
-                db.execute('DELETE FROM network_stats WHERE section_id=? AND sport=?',(sid,sport));continue
-            speeds=[r['timed_m']/r['elapsed_s']*3.6 for r in selected if r['elapsed_s']>0 and r['timed_m']>0]
-            references[(generation,sport)]=max(references.get((generation,sport),1),len(selected))
-            ranges=merge_ranges([interval for r in selected for interval in json.loads(r['ranges'])])
-            db.execute('INSERT OR REPLACE INTO network_stats VALUES(?,?,?,?,?,?)',
-                (sid,sport,len(selected),statistics.median(speeds) if speeds and sport!='all' else None,len(speeds),json.dumps(ranges)))
-        db.execute('DELETE FROM network_dirty WHERE section_id=?',(sid,))
-    for generation in {key[0] for key in references}:
-        row=db.execute('SELECT scales FROM network_generations WHERE id=?',(generation,)).fetchone()
-        if row and row[0]:
-            scales=json.loads(row[0])
+def aggregate_dirty(db,limit=50):
+    # Snapshot and compute without acquiring SQLite's single-writer lock.
+    db.execute('BEGIN')
+    prepared=[]
+    try:
+        dirty=db.execute('''SELECT d.section_id,d.revision,s.generation FROM network_dirty d
+            CROSS JOIN network_sections s ON s.id=d.section_id LIMIT ?''',(limit,)).fetchall()
+        for item in dirty:
+            sid,revision,generation=tuple(item)
+            rows=[dict(row) for row in db.execute('''SELECT c.*,a.sport FROM network_contributions c
+                JOIN activities a ON a.id=c.activity_id WHERE c.generation=? AND c.section_id=?''',(generation,sid))]
+            stats=[]
             for sport in ('cycling','running','all'):
-                scales[sport]['max_count']=max(scales[sport]['max_count'],references.get((generation,sport),1))
-            db.execute('UPDATE network_generations SET scales=? WHERE id=?',(json.dumps(scales),generation))
-    db.execute('UPDATE network_state SET data_revision=data_revision+1 WHERE id=1');db.commit()
+                selected=[row for row in rows if sport=='all' or row['sport']==sport]
+                if not selected:continue
+                speeds=[r['timed_m']/r['elapsed_s']*3.6 for r in selected if r['elapsed_s']>0 and r['timed_m']>0]
+                ranges=merge_ranges([interval for r in selected for interval in json.loads(r['ranges'])])
+                stats.append((sid,sport,len(selected),statistics.median(speeds) if speeds and sport!='all' else None,
+                              len(speeds),json.dumps(ranges)))
+            prepared.append((sid,revision,generation,stats))
+    finally:
+        db.rollback()
+    if not prepared:return False
+
+    def publish(connection):
+        references={};changed=False
+        for sid,revision,generation,stats in prepared:
+            current=connection.execute('SELECT revision FROM network_dirty WHERE section_id=?',(sid,)).fetchone()
+            # A contribution changed after the snapshot: leave it dirty for the
+            # next batch, rather than publishing or clearing stale statistics.
+            if current is None or current[0]!=revision:continue
+            connection.execute('DELETE FROM network_stats WHERE section_id=?',(sid,))
+            connection.executemany('INSERT INTO network_stats VALUES(?,?,?,?,?,?)',stats)
+            connection.execute('DELETE FROM network_dirty WHERE section_id=? AND revision=?',(sid,revision))
+            changed=True
+            for stat in stats:
+                key=(generation,stat[1]);references[key]=max(references.get(key,1),stat[2])
+        for generation in {key[0] for key in references}:
+            row=connection.execute('SELECT scales FROM network_generations WHERE id=?',(generation,)).fetchone()
+            if row and row[0]:
+                scales=json.loads(row[0])
+                for sport in ('cycling','running','all'):
+                    scales[sport]['max_count']=max(scales[sport]['max_count'],references.get((generation,sport),1))
+                connection.execute('UPDATE network_generations SET scales=? WHERE id=?',(json.dumps(scales),generation))
+        if changed:connection.execute('UPDATE network_state SET data_revision=data_revision+1 WHERE id=1')
+    write_transaction(db,'coverage.aggregate',publish)
     return True
 
 
 def refresh_publication(db):
-    db.execute('BEGIN IMMEDIATE')
-    state=db.execute('SELECT * FROM network_state WHERE id=1').fetchone()
-    staging=state['staging_generation']
-    if staging:
-        generation=db.execute('SELECT status FROM network_generations WHERE id=?',(staging,)).fetchone()
-        if generation and generation[0]=='matching':
+    db.execute('BEGIN')
+    scales=None
+    try:
+        state=dict(db.execute('SELECT * FROM network_state WHERE id=1').fetchone())
+        staging=state['staging_generation']
+        if staging:
+            generation=db.execute('SELECT status FROM network_generations WHERE id=?',(staging,)).fetchone()
+            if not generation or generation[0]!='matching':return
             jobs={r[0]:r[1] for r in db.execute('SELECT status,COUNT(*) FROM network_jobs WHERE generation=? GROUP BY status',(staging,))}
-            dirty=db.execute('SELECT 1 FROM network_dirty d JOIN network_sections s ON s.id=d.section_id WHERE s.generation=? LIMIT 1',(staging,)).fetchone()
-            total=sum(jobs.values());done=jobs.get('completed',0)
-            db.execute('UPDATE network_state SET progress_done=?,progress_total=? WHERE id=1',(done,total))
-            if not dirty and not jobs.get('pending',0) and not jobs.get('processing',0):
-                if jobs.get('failed',0):db.execute("UPDATE network_state SET status='failed',error='Some activities failed to match; retry to finish this graph.' WHERE id=1")
-                else:
-                    scales={}
-                    for sport in ('cycling','running','all'):
-                        rows=db.execute('''SELECT st.speed_kmh,st.activity_count FROM network_stats st
-                            JOIN network_sections s ON s.id=st.section_id WHERE s.generation=? AND st.sport=?''',(staging,sport)).fetchall()
-                        speeds=sorted(row[0] for row in rows if row[0] is not None)
-                        scales[sport]={'speed_max':max(1,speeds[min(len(speeds)-1,int(len(speeds)*.95))]) if speeds else None,
-                                       'max_count':max([row[1] for row in rows],default=1)}
-                    db.execute('UPDATE network_generations SET scales=? WHERE id=?',(json.dumps(scales),staging))
-                    db.execute("UPDATE network_jobs SET status='cancelled' WHERE status IN ('pending','processing','failed') AND generation IN (SELECT id FROM network_generations WHERE status='published')")
-                    db.execute("UPDATE network_generations SET status='retired',published_at=CURRENT_TIMESTAMP WHERE status='published'")
-                    db.execute("UPDATE network_generations SET status='published',published_at=CURRENT_TIMESTAMP WHERE id=?",(staging,))
-                    db.execute("""UPDATE network_state SET active_generation=?,staging_generation=NULL,status='ready',phase='',error=NULL,
-                        revision=revision+1,data_revision=data_revision+1 WHERE id=1""",(staging,))
-    elif state['active_generation']:
-        pending=db.execute("SELECT 1 FROM network_jobs WHERE generation=? AND status IN ('pending','processing') LIMIT 1",(state['active_generation'],)).fetchone()
-        failed=db.execute("SELECT 1 FROM network_jobs WHERE generation=? AND status='failed' LIMIT 1",(state['active_generation'],)).fetchone()
-        db.execute('UPDATE network_state SET status=?,phase=?,error=? WHERE id=1',
-            ('processing' if pending else 'failed' if failed else 'ready','matching activities' if pending else '',
-             'Some activities failed; retry matching.' if failed else None))
-    db.commit()
+            dirty=db.execute('SELECT 1 FROM network_dirty d CROSS JOIN network_sections s ON s.id=d.section_id WHERE s.generation=? LIMIT 1',(staging,)).fetchone()
+            if not dirty and not jobs.get('pending',0) and not jobs.get('processing',0) and not jobs.get('failed',0):
+                scales={}
+                for sport in ('cycling','running','all'):
+                    rows=db.execute('SELECT st.speed_kmh,st.activity_count FROM network_stats st JOIN network_sections s ON s.id=st.section_id WHERE s.generation=? AND st.sport=?',(staging,sport)).fetchall()
+                    speeds=sorted(row[0] for row in rows if row[0] is not None)
+                    scales[sport]={'speed_max':max(1,speeds[min(len(speeds)-1,int(len(speeds)*.95))]) if speeds else None,
+                                   'max_count':max((row[1] for row in rows),default=1)}
+        elif not state['active_generation']:
+            return
+        else:
+            pending=db.execute("SELECT 1 FROM network_jobs WHERE generation=? AND status IN ('pending','processing') LIMIT 1",(state['active_generation'],)).fetchone()
+            failed=db.execute("SELECT 1 FROM network_jobs WHERE generation=? AND status='failed' LIMIT 1",(state['active_generation'],)).fetchone()
+            expected=('processing' if pending else 'failed' if failed else 'ready',
+                      'matching activities' if pending else '', 'Some activities failed; retry matching.' if failed else None)
+            if (state['status'],state['phase'],state['error'])==expected:return
+    finally:
+        db.rollback()
+
+    def publish(connection):
+        latest=connection.execute('SELECT revision,data_revision,staging_generation,active_generation FROM network_state WHERE id=1').fetchone()
+        if tuple(latest)!=(state['revision'],state['data_revision'],staging,state['active_generation']):return
+        if staging:
+            current=connection.execute('SELECT status FROM network_generations WHERE id=?',(staging,)).fetchone()
+            if not current or current[0]!='matching':return
+            counts={r[0]:r[1] for r in connection.execute('SELECT status,COUNT(*) FROM network_jobs WHERE generation=? GROUP BY status',(staging,))}
+            dirty=connection.execute('SELECT 1 FROM network_dirty d CROSS JOIN network_sections s ON s.id=d.section_id WHERE s.generation=? LIMIT 1',(staging,)).fetchone()
+            connection.execute('UPDATE network_state SET progress_done=?,progress_total=? WHERE id=1',(counts.get('completed',0),sum(counts.values())))
+            if dirty or counts.get('pending',0) or counts.get('processing',0):return
+            if counts.get('failed',0):
+                connection.execute("UPDATE network_state SET status='failed',error='Some activities failed to match; retry to finish this graph.' WHERE id=1")
+                return
+            if scales is None:return
+            connection.execute('UPDATE network_generations SET scales=? WHERE id=?',(json.dumps(scales),staging))
+            connection.execute("UPDATE network_jobs SET status='cancelled' WHERE status IN ('pending','processing','failed') AND generation IN (SELECT id FROM network_generations WHERE status='published')")
+            connection.execute("UPDATE network_generations SET status='retired',published_at=CURRENT_TIMESTAMP WHERE status='published'")
+            connection.execute("UPDATE network_generations SET status='published',published_at=CURRENT_TIMESTAMP WHERE id=?",(staging,))
+            connection.execute("UPDATE network_state SET active_generation=?,staging_generation=NULL,status='ready',phase='',error=NULL,revision=revision+1,data_revision=data_revision+1 WHERE id=1",(staging,))
+        else:
+            pending=connection.execute("SELECT 1 FROM network_jobs WHERE generation=? AND status IN ('pending','processing') LIMIT 1",(state['active_generation'],)).fetchone()
+            failed=connection.execute("SELECT 1 FROM network_jobs WHERE generation=? AND status='failed' LIMIT 1",(state['active_generation'],)).fetchone()
+            new_status='processing' if pending else 'failed' if failed else 'ready'
+            phase='matching activities' if pending else ''
+            error='Some activities failed; retry matching.' if failed else None
+            connection.execute('UPDATE network_state SET status=?,phase=?,error=? WHERE id=1',(new_status,phase,error))
+    write_transaction(db,'coverage.publish',publish,job_id=staging or state['active_generation'])
 
 
 def section_detail(db,sid,sport,page=0):
     section=db.execute('SELECT id,name,road_class,generation,length_m FROM network_sections WHERE id=?',(sid,)).fetchone()
     if section is None:raise AppError(404,'Network section not found.')
     where='' if sport=='all' else ' AND a.sport=?'
-    params=(sid,) if sport=='all' else (sid,sport)
+    params=(section['generation'],sid) if sport=='all' else (section['generation'],sid,sport)
     rows=db.execute('''SELECT a.id,a.start_time,a.sport,c.timed_m,c.elapsed_s FROM network_contributions c
-        JOIN activities a ON a.id=c.activity_id WHERE c.section_id=?'''+where+' ORDER BY a.start_time DESC,a.id LIMIT 25 OFFSET ?',(*params,page*25))
+        JOIN activities a ON a.id=c.activity_id WHERE c.generation=? AND c.section_id=?'''+where+' ORDER BY a.start_time DESC,a.id LIMIT 25 OFFSET ?',(*params,page*25))
     stats=db.execute('SELECT * FROM network_stats WHERE section_id=? AND sport=?',(sid,sport)).fetchone()
     return {'section':dict(section),'stats':dict(stats) if stats else None,'page':page,'activities':[dict(row) for row in rows]}
 

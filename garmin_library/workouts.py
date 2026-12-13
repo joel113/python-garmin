@@ -5,6 +5,7 @@ import logging
 import urllib.error
 
 from garmin_library.errors import AppError
+from garmin_library.transactions import operation, write_transaction
 
 LOG = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ def validate_workouts(payload):
     return payload
 
 
+@operation('workouts.fetch')
 def fetch_activity_equipment(context, client, aid):
     """Persist one attempt; failed refreshes retain the last successful payload."""
     if not garmin_activity_id(aid):
@@ -55,20 +57,19 @@ def fetch_activity_equipment(context, client, aid):
         error = 'Garmin returned invalid workout data.'
     # Do not keep a SQLite connection/transaction open during network requests.
     with closing(context.connect()) as db:
-        db.execute('BEGIN IMMEDIATE')
-        if not db.execute('SELECT 1 FROM activities WHERE id=?', (aid,)).fetchone():
-            db.rollback()
-            return False
-        if error is None:
-            db.execute('''INSERT INTO activity_workouts(activity_id,payload_json,fetched_at,last_attempt_at,last_error)
-                VALUES(?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL)
-                ON CONFLICT(activity_id) DO UPDATE SET payload_json=excluded.payload_json,
-                fetched_at=excluded.fetched_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL''', (aid, encoded))
-        else:
-            db.execute('''INSERT INTO activity_workouts(activity_id,last_attempt_at,last_error)
-                VALUES(?,CURRENT_TIMESTAMP,?) ON CONFLICT(activity_id) DO UPDATE SET
-                last_attempt_at=excluded.last_attempt_at,last_error=excluded.last_error''', (aid, error))
-        db.commit()
+        def persist(connection):
+            if not connection.execute('SELECT 1 FROM activities WHERE id=?',(aid,)).fetchone():return False
+            if error is None:
+                connection.execute('''INSERT INTO activity_workouts(activity_id,payload_json,fetched_at,last_attempt_at,last_error)
+                    VALUES(?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL)
+                    ON CONFLICT(activity_id) DO UPDATE SET payload_json=excluded.payload_json,
+                    fetched_at=excluded.fetched_at,last_attempt_at=excluded.last_attempt_at,last_error=NULL''',(aid,encoded))
+            else:
+                connection.execute('''INSERT INTO activity_workouts(activity_id,last_attempt_at,last_error)
+                    VALUES(?,CURRENT_TIMESTAMP,?) ON CONFLICT(activity_id) DO UPDATE SET
+                    last_attempt_at=excluded.last_attempt_at,last_error=excluded.last_error''',(aid,error))
+            return True
+        if not write_transaction(db,'workouts.persist',persist,job_id=aid):return False
     if error:
         LOG.warning('Activity %s: %s', aid, error)
     if unauthorized:

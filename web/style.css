@@ -17,3 +17,4 @@
 
 #coverage-panel{flex:none;max-height:38vh;overflow:auto;padding:.6rem 1rem;border:1px solid #dbe4e6;border-radius:8px;background:#fff}.coverage-controls{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}.coverage-region-picker{display:flex;gap:.7rem;align-items:end;flex-wrap:wrap}.coverage-region-picker label{display:grid;gap:.4rem}#coverage-regions{min-width:280px;max-width:90vw}#coverage-selected-regions{list-style:none;padding:0}#coverage-selected-regions li{display:flex;gap:.8rem;align-items:center;margin:.4rem 0}#coverage-activities{display:flex;gap:.4rem;flex-wrap:wrap}#coverage-setup summary,#coverage-section summary{cursor:pointer;font-weight:600}#coverage-status{margin:.5rem 0}#coverage-section{margin-top:.6rem}
 .equipment-tag{display:inline-block;padding:.2rem .55rem;margin:.2rem .4rem .2rem 0;border:1px solid currentColor;border-radius:1rem;font-size:.85rem}
+.track-heading{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}

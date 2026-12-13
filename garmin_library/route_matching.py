@@ -10,6 +10,7 @@ import math
 from garmin_library.errors import AppError
 from garmin_library.geometry import display_segments, distance_between
 from garmin_library.routes import planned_route_detail
+from garmin_library.transactions import TransactionCancelled, is_busy, write_transaction
 
 LOG = logging.getLogger(__name__)
 
@@ -206,21 +207,18 @@ def process_route_matching_job(context, stop):
             if not progress.execute("SELECT 1 FROM route_matching_jobs WHERE status='pending' LIMIT 1").fetchone():
                 state = progress.execute("SELECT status FROM route_matching_state WHERE id=1").fetchone()
                 if state[0] in {"pending", "processing"}:
-                    progress.execute("BEGIN IMMEDIATE")
-                    update_matching_status(progress)
-                    progress.commit()
+                    write_transaction(progress,'routes.status',update_matching_status,stop=stop)
                 return False
-            progress.execute("BEGIN IMMEDIATE")
-            job = progress.execute("""SELECT route_id,revision FROM route_matching_jobs
-                WHERE status='pending' ORDER BY route_id LIMIT 1""").fetchone()
+            def claim(connection):
+                job = connection.execute("SELECT route_id,revision FROM route_matching_jobs WHERE status='pending' ORDER BY route_id LIMIT 1").fetchone()
+                if job is not None:
+                    connection.execute("UPDATE route_matching_jobs SET status='processing',error=NULL WHERE route_id=?",(job['route_id'],))
+                update_matching_status(connection)
+                return job
+            job = write_transaction(progress,'routes.claim',claim,stop=stop)
             if job is None:
-                update_matching_status(progress)
-                progress.commit()
                 return False
             rid, revision = job["route_id"], job["revision"]
-            progress.execute("UPDATE route_matching_jobs SET status='processing',error=NULL WHERE route_id=?", (rid,))
-            update_matching_status(progress)
-            progress.commit()
             db.execute("BEGIN")
             if not matching_job_is_current(db, rid, revision):
                 raise RouteMatchingCancelled()
@@ -256,45 +254,65 @@ def process_route_matching_job(context, stop):
                                         match["track_coverage"], match["shared_m"], match["direction"],
                                         json.dumps(match["ranges"]), state["revision"]))
             db.rollback()
-            progress.execute("BEGIN IMMEDIATE")
-            if stop.is_set() or not matching_job_is_current(progress, rid, revision):
-                raise RouteMatchingCancelled()
-            # Publish only this route, retaining every other route's cached results.
-            progress.execute("DELETE FROM route_track_matches WHERE route_id=?", (rid,))
-            progress.executemany("INSERT INTO route_track_matches VALUES(?,?,?,?,?,?,?,?,?)", results)
-            progress.execute("DELETE FROM route_matching_jobs WHERE route_id=? AND revision=?", (rid, revision))
-            progress.execute("""UPDATE route_matching_state SET progress_done=progress_done+1,
-                progress_total=MAX(progress_total,progress_done+1) WHERE id=1""")
-            update_matching_status(progress)
-            progress.commit()
+            def publish(connection):
+                if stop.is_set() or not matching_job_is_current(connection,rid,revision):raise RouteMatchingCancelled()
+                connection.execute('DELETE FROM route_track_matches WHERE route_id=?',(rid,))
+                connection.executemany('INSERT INTO route_track_matches VALUES(?,?,?,?,?,?,?,?,?)',results)
+                connection.execute('DELETE FROM route_matching_jobs WHERE route_id=? AND revision=?',(rid,revision))
+                connection.execute('UPDATE route_matching_state SET progress_done=progress_done+1,progress_total=MAX(progress_total,progress_done+1) WHERE id=1')
+                update_matching_status(connection)
+            write_transaction(progress,'routes.publish',publish,job_id=rid,stop=stop)
             return True
-    except RouteMatchingCancelled:
-        if rid is not None:
-            with closing(context.connect()) as db:
-                db.execute("""UPDATE route_matching_jobs SET status='pending'
-                    WHERE route_id=? AND revision=? AND status='processing'""", (rid, revision))
-                update_matching_status(db)
-                db.commit()
+    except (RouteMatchingCancelled, TransactionCancelled):
+        _recover_route_job(context,rid,revision,'pending',None)
         return True
-    except Exception:
-        LOG.exception("Route matching failed for route %s", rid)
-        if rid is not None:
-            with closing(context.connect()) as db:
-                db.execute("""UPDATE route_matching_jobs SET status='failed',error='Route matching failed.'
-                    WHERE route_id=? AND revision=?""", (rid, revision))
-                update_matching_status(db)
-                db.commit()
+    except Exception as error:
+        if is_busy(error):
+            LOG.warning('Route matching waiting for database; route=%s',rid)
+            _recover_route_job(context,rid,revision,'pending',None)
+        else:
+            LOG.exception('Route matching failed for route %s',rid)
+            _recover_route_job(context,rid,revision,'failed','Route matching failed.')
         return False
+
+
+def _recover_route_job(context,rid,revision,status,error):
+    if rid is None:return
+    try:
+        with closing(context.connect()) as db:
+            def recover(connection):
+                connection.execute("UPDATE route_matching_jobs SET status=?,error=? WHERE route_id=? AND revision=? AND status='processing'",(status,error,rid,revision))
+                update_matching_status(connection)
+            write_transaction(db,'routes.recover',recover,job_id=rid)
+    except Exception:
+        # The owning worker requeues unfinished jobs on its next idle iteration.
+        LOG.warning('Could not record route recovery; will retry from worker loop; route=%s',rid)
 
 
 def route_matching_worker(context, stop):
     """Resume durable jobs and isolate publication/failures to individual routes."""
-    with closing(context.connect()) as db:
-        db.execute("UPDATE route_matching_jobs SET status='pending' WHERE status='processing'")
-        update_matching_status(db)
-        db.commit()
+    recover=True
     while not stop.is_set():
-        if not process_route_matching_job(context, stop):
+        try:
+            if recover:
+                with closing(context.connect()) as db:
+                    def resume(connection):
+                        connection.execute("UPDATE route_matching_jobs SET status='pending',error=NULL WHERE status='processing'")
+                        update_matching_status(connection)
+                    write_transaction(db,'routes.resume',resume,stop=stop)
+                recover=False
+            if not process_route_matching_job(context,stop):
+                recover=True
+                stop.wait(2)
+            else:
+                # Also catch a cancellation whose best-effort recovery was busy.
+                recover=True
+        except TransactionCancelled:
+            return
+        except Exception as error:
+            recover=True
+            if is_busy(error):LOG.warning('Route worker waiting for database')
+            else:LOG.exception('Route worker iteration failed; retrying')
             stop.wait(2)
 
 

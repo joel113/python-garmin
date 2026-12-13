@@ -5,10 +5,12 @@ import unittest
 import urllib.error
 import urllib.request
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from garmin_library.http import Handler
+from garmin_library.context import AppContext
 from garmin_library.server import ApplicationServer
 from support import GPX, TemporaryLibrary, seed_baseline
 
@@ -61,6 +63,70 @@ class HTTPTests(TemporaryLibrary, unittest.TestCase):
         status, body, _ = self.request('/')
         self.assertEqual(status,200)
         self.assertIn(b'Temporary library',body)
+
+    def test_categories_are_offline_revision_checked_and_same_origin(self):
+        code,labels,_=self.request('/api/categories')
+        self.assertEqual(code,200)
+        self.assertTrue(any(label['id']=='intervals' for label in labels))
+        payload={'revision':0,'labels':['training','endurance'],'reviewed':['purpose','session']}
+        self.assertEqual(self.request('/api/track/sample/categories','PUT',payload,{'Origin':'https://untrusted.invalid'})[0],403)
+        self.assertEqual(self.request('/api/track/sample/categories','PUT',payload,{'Host':'untrusted.invalid'})[0],403)
+        code,result,_=self.request('/api/track/sample/categories','PUT',payload)
+        self.assertEqual(code,200);self.assertEqual(result['labels'],payload['labels'])
+        self.assertEqual(self.request('/api/track/sample/categories','PUT',payload)[0],409)
+        self.assertEqual(self.request('/api/track/missing/categories')[0],404)
+        self.assertEqual(self.request('/api/categories/review?mode=all')[1]['total'],1)
+        settings=self.request('/api/category-settings')[1]
+        self.assertEqual(self.request('/api/category-settings','PUT',{'revision':settings['settings_revision'],'timezone':'Europe/Berlin','profiles':[]})[0],200)
+        self.assertEqual(self.request('/api/category-analysis','POST',{'action':'analyze'})[0],200)
+        result=self.request('/api/categories/bulk','POST',{'items':[
+            {'id':'sample','revision':result['revision'],'labels':['commute'],'reviewed':['purpose']},
+            {'id':'missing','revision':0,'labels':[],'reviewed':[]}]})[1]
+        self.assertEqual([r['status'] for r in result['results']],[200,404])
+        self.assertEqual(self.request('/api/categories','POST',{'name':'Lunch run','dimension':'session','sport':'running'})[0],201)
+        self.assertEqual(self.request('/api/categories','POST',{'name':'','dimension':'session'})[0],400)
+
+    def test_track_preview_preserves_gaps_and_handles_missing_gps(self):
+        code,preview,_=self.request('/api/track/sample/preview')
+        self.assertEqual(code,200);self.assertEqual(preview['activity_id'],'sample')
+        self.assertEqual(preview['segments'],self.request('/api/track/sample')[1])
+        with closing(self.context.connect()) as db:
+            db.execute("INSERT INTO track_points(activity_id,seq,lat,lon,timestamp) VALUES('sample',3,49,12,'2026-01-02T10:00:00')")
+            db.execute("INSERT INTO track_points(activity_id,seq,lat,lon,timestamp) VALUES('sample',4,49.001,12.001,'2026-01-02T10:01:00')")
+            db.execute("INSERT INTO activities(id,file_path,sport) VALUES('indoor','indoor.fit','running')")
+            db.commit()
+        result=self.request('/api/track/sample/preview')[1]
+        self.assertEqual(len(result['segments']),2,'Preview must not connect a GPS discontinuity')
+        self.assertEqual(self.request('/api/track/indoor/preview')[1]['segments'],[])
+        self.assertEqual(self.request('/api/track/missing/preview')[0],404)
+
+    def test_activity_sport_edit_requires_same_origin_and_current_revision(self):
+        code,metadata,_=self.request('/api/track/sample/metadata')
+        self.assertEqual(code,200)
+        self.assertIn('running',metadata['sports'])
+        body={'sport':'running','sport_revision':metadata['sport_revision']}
+        self.assertEqual(self.request('/api/track/sample/metadata','PUT',body,{'Origin':'https://untrusted.invalid'})[0],403)
+        self.assertEqual(self.request('/api/track/sample/metadata','PUT',body,{'Host':'untrusted.invalid'})[0],403)
+        code,result,_=self.request('/api/track/sample/metadata','PUT',body)
+        self.assertEqual(code,200)
+        self.assertEqual(result['sport'],'running')
+        self.assertEqual(self.request('/api/track/sample/metadata','PUT',body)[0],409)
+        self.assertEqual(self.request('/api/track/missing/metadata')[0],404)
+        self.assertEqual(self.request('/api/track/sample/metadata','DELETE',{})[0],405)
+
+    def test_garmin_fetch_controls_are_same_origin_and_do_not_start_network_requests(self):
+        self.server.context=AppContext(replace(self.context.settings,api_key='synthetic-key'))
+        with patch('garmin_library.garmin_sync._fetch_new',side_effect=AssertionError('Queuing must remain offline')):
+            code,state,_=self.request('/api/garmin/fetch')
+            self.assertEqual(code,200)
+            self.assertTrue(state['configured'])
+            self.assertEqual(self.request('/api/garmin/fetch','POST',{}, {'Origin':'https://untrusted.invalid'})[0],403)
+            self.assertEqual(self.request('/api/garmin/fetch','POST',{}, {'Host':'untrusted.invalid'})[0],403)
+            code,state,_=self.request('/api/garmin/fetch','POST',{})
+            self.assertEqual(code,202)
+            self.assertEqual(state['status'],'queued')
+            self.assertEqual(self.request('/api/garmin/fetch','POST',{})[0],409)
+            self.assertEqual(self.request('/api/garmin/fetch','DELETE',{})[0],405)
 
     def test_track_equipment_is_local_and_reports_missing_activity(self):
         with patch('garmin_library.garmin.api_request', side_effect=AssertionError('HTTP reads must remain offline')):

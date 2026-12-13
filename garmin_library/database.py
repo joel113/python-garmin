@@ -4,6 +4,7 @@ import sqlite3
 import threading
 
 from garmin_library.network_schema import setup_network_schema
+from garmin_library.transactions import ObservedConnection, operation
 
 _SCHEMA_LOCK = threading.Lock()
 _READY_SCHEMAS = set()
@@ -53,7 +54,7 @@ def _schema_is_current(db):
 
 def connect(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(db_path, timeout=30)
+    db = sqlite3.connect(db_path, timeout=30, factory=ObservedConnection)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys = ON')
     try:
@@ -63,7 +64,8 @@ def connect(db_path: Path):
             with _SCHEMA_LOCK:
                 if _schema_key(db, db_path) not in _READY_SCHEMAS:
                     if not _schema_is_current(db):
-                        _setup_schema(db)
+                        with operation('schema.setup'):
+                            _setup_schema(db)
                     _READY_SCHEMAS.add(_schema_key(db, db_path))
         return db
     except Exception:
@@ -93,6 +95,20 @@ def _setup_schema(db):
         payload_json TEXT, fetched_at TEXT, last_attempt_at TEXT NOT NULL,
         last_error TEXT
       );
+      CREATE TABLE IF NOT EXISTS activity_sport_edits (
+        activity_id TEXT PRIMARY KEY REFERENCES activities(id) ON DELETE CASCADE,
+        source_sport TEXT, sport TEXT, revision INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS garmin_fetch_state (
+        id INTEGER PRIMARY KEY CHECK(id=1), job_id TEXT,
+        status TEXT NOT NULL DEFAULT 'idle', phase TEXT NOT NULL DEFAULT '',
+        scanned INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+        downloaded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+        warnings INTEGER NOT NULL DEFAULT 0, activity_id TEXT,
+        started_at TEXT, finished_at TEXT, error TEXT
+      );
+      INSERT OR IGNORE INTO garmin_fetch_state(id) VALUES(1);
       CREATE TABLE IF NOT EXISTS planned_routes (
         id TEXT PRIMARY KEY, source_hash TEXT NOT NULL UNIQUE, stored_filename TEXT NOT NULL,
         original_filename TEXT NOT NULL, name TEXT NOT NULL, sport TEXT NOT NULL DEFAULT 'generic',
@@ -224,6 +240,8 @@ def _setup_schema(db):
         db.commit()
     setup_route_matching_queue(db)
     setup_network_schema(db)
+    from garmin_library.category_schema import setup_category_schema
+    setup_category_schema(db)
 
 def setup_route_matching_queue(db):
     """Install durable per-route jobs once, preserving completed legacy caches."""
